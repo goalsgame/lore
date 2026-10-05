@@ -13,6 +13,7 @@ mod storage_service;
 mod storage_service_v4;
 mod stream_handler;
 mod stream_observer;
+mod token_expiry;
 
 /// A server configuration builder set to serve on a UDP socket bound here to a free loopback
 /// port, and that socket's address.
