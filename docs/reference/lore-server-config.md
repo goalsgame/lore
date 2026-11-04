@@ -412,6 +412,11 @@ internal endpoint accepts. A peer running a release without one of
 these RPCs answers it `UNIMPLEMENTED` as well, so upgrade the peer before
 turning a flag on.
 
+`max_lock_response_bytes` under `[server.grpc_public_services.forwarded_requests]`
+bounds each forwarded lock response during decoding (default 64 MiB). Oversized
+responses fail before they are forwarded to the caller. This is independent of
+the public lock service's outbound encoding limit.
+
 `[server.grpc_public_services.forwarded_requests.client]` configures the channel to
 the peer. The defaults suit a long-lived connection that sits idle between
 forwards; tune them to the path the peer is actually reached over:

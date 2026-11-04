@@ -111,6 +111,7 @@ impl Message for Connect {
                         .granted_access(Some(&token), self.repository)
                         .await
                         .map_err(MessageHandleError::from_authorization)?;
+                    context.remove::<PartitionGrants>();
                     if let Some(grants) = grants {
                         context.insert(PartitionGrants {
                             repository_id: self.repository,
@@ -140,11 +141,12 @@ impl Message for Connect {
                 }
                 context.insert(claims);
             }
-            if let Some(grants) = repository_authorizer
+            let grants = repository_authorizer
                 .granted_access(None, self.repository)
                 .await
-                .map_err(MessageHandleError::from_authorization)?
-            {
+                .map_err(MessageHandleError::from_authorization)?;
+            context.remove::<PartitionGrants>();
+            if let Some(grants) = grants {
                 // Enumerated without a token too, so each command is a set lookup
                 // rather than an authorizer call.
                 context.insert(PartitionGrants {
