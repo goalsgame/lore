@@ -28,6 +28,7 @@ use quinn::WriteError;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing::Span;
 use tracing::debug;
@@ -601,6 +602,7 @@ async fn write_responses<ServiceType: QuicService>(
     mut send: SendStream,
     mut responses: mpsc::UnboundedReceiver<QueuedResponse>,
     reporter: ResponseReporter<ServiceType>,
+    draining: CancellationToken,
 ) {
     let mut queue = FrameQueue::new(RESPONSES_KEPT_PER_STREAM);
     let mut failed = false;
@@ -646,6 +648,11 @@ async fn write_responses<ServiceType: QuicService>(
     .await;
 
     if failed {
+        return;
+    }
+    if draining.is_cancelled() {
+        // Finishing the stream, dropping included, makes the client abandon answers in transit.
+        let _ = send.stopped().await;
         return;
     }
     debug!("Sending finish");
@@ -704,6 +711,7 @@ where
         &self,
         recv: &mut RecvStream,
         send: SendStream,
+        stop: &CancellationToken,
     ) -> Result<(), StreamHandlerError> {
         debug!("Handling stream");
 
@@ -717,7 +725,9 @@ where
         );
 
         let (responses, queued) = mpsc::unbounded_channel();
-        lore_spawn_net!(write_responses(send, queued, self.response_reporter()).in_current_span());
+        lore_spawn_net!(
+            write_responses(send, queued, self.response_reporter(), stop.clone()).in_current_span()
+        );
         let stream = StreamQueues {
             limiter: Arc::new(Semaphore::new(self.process_limit)),
             responses,
@@ -732,7 +742,15 @@ where
             // would not return, holding its net worker and keeping the tasks waiting to run there,
             // such as the connection's stream writers, from running.
             tokio::task::consume_budget().await;
-            let mut next_chunk = match recv.read_chunk(self.service.max_chunk_size(), false).await {
+            let read = tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    debug!("Server draining, no longer reading requests from stream");
+                    return Ok(());
+                }
+                read = recv.read_chunk(self.service.max_chunk_size(), false) => read,
+            };
+            let mut next_chunk = match read {
                 Ok(chunk) => chunk,
                 Err(err) => {
                     if is_graceful_close(&err) {
@@ -780,6 +798,10 @@ where
         }
 
         Ok(())
+    }
+
+    fn in_flight(&self) -> usize {
+        self.admission.load(Ordering::Relaxed)
     }
 
     async fn close(

@@ -15,6 +15,7 @@ use lore_transport::quic::QuicServiceError;
 use lore_transport::quic::command_header::COMMAND_HEADER_SIZE;
 use lore_transport::quic::command_header::CommandHeader;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use tracing::Span;
 use tracing::debug;
 use tracing::info;
@@ -54,11 +55,20 @@ pub enum StreamHandlerError {
 #[async_trait]
 pub trait StreamDataHandler: Send + Sync + 'static {
     /// For handling data from stream-based streams (i.e. Quinn).
+    ///
+    /// Stops reading once `stop` is cancelled: requests already read are still answered on
+    /// `send`, which is then held open rather than finished.
     async fn handle_stream(
         &self,
         recv: &mut RecvStream,
         send: SendStream,
+        stop: &CancellationToken,
     ) -> Result<(), StreamHandlerError>;
+
+    /// Requests read from this connection and not yet answered.
+    fn in_flight(&self) -> usize {
+        0
+    }
 
     /// For closing Quinn streams
     async fn close(
