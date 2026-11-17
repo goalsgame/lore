@@ -5395,7 +5395,7 @@ fn emit_diff_item_with_auto_resolve(
 ///
 /// A side whose content can't be read leaves the conflict, so that a diff still reports it.
 #[lore_macro::test_pub]
-async fn try_auto_resolve_conflict(
+pub(crate) async fn try_auto_resolve_conflict(
     change_from: &NodeChange,
     change_to: &NodeChange,
 ) -> Result<Option<NodeChange>, BranchError> {

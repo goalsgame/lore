@@ -511,7 +511,8 @@ pub struct MergeRepositoryResult {
     /// Conflict-realization context: the 3-way merge inputs and the conflict
     /// pairs from the diff. Surfaced so `merge_start_all` can spell them from
     /// the link's mount and call `realize_conflicts` without re-running
-    /// diff3. `None` when no conflicts (`!has_conflicts`).
+    /// diff3. `None` without conflicts, unless the repository is a link and
+    /// both sides changed files the merge auto-merged.
     pub conflict_context: Option<ConflictRealizeContext>,
 }
 
@@ -524,6 +525,8 @@ pub struct ConflictRealizeContext {
     pub state_base: Arc<State>,
     pub state_from: Arc<State>,
     pub state_to: Arc<State>,
+    /// The merge's staged state, which records which of `conflicts` were auto-merged.
+    pub state_staged: Arc<State>,
     /// Paths are relative to the merged repository's root, which for a linked repo merge is not
     /// the working tree: [`mount_conflicts`] names each by its node to spell it from the mount.
     pub conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
@@ -973,7 +976,7 @@ async fn apply_prepared_merge(
         .await;
     }
 
-    let conflict_context = if has_conflicts {
+    let conflict_context = if has_conflicts || (repository.is_link() && !conflicts.is_empty()) {
         let state_base = state::State::deserialize(repository.clone(), diff_base)
             .await
             .forward::<MergeError>("deserializing diff base state")?;
@@ -987,6 +990,7 @@ async fn apply_prepared_merge(
             state_base,
             state_from,
             state_to,
+            state_staged: state_staged.clone(),
             conflicts,
         })
     } else {
@@ -1647,10 +1651,10 @@ struct MergedLink {
     missing_branches: Vec<NestedMissingBranches>,
 }
 
-/// Inputs captured for a link merge that produced conflicts so the caller can
-/// realize markers + sidecars on disk *after* `stage_link_pin` runs (the pin
-/// step expects the link's pre-merge content on disk; markers are written on
-/// top once the pin is in place).
+/// Inputs captured for a link merge in which both sides changed files, so the
+/// caller can write the merged files, or markers and sidecars, on disk *after*
+/// `stage_link_pin` runs (the pin step expects the link's pre-merge content on
+/// disk; the merge is written on top once the pin is in place).
 struct PendingConflictRealize {
     link_context: Arc<RepositoryContext>,
     link_path: String,
@@ -1750,14 +1754,15 @@ async fn mount_conflict_change(
 /// pairs two changes at different paths.
 async fn mount_conflicts(
     pending: &PendingConflictRealize,
+    conflicts: &[(NodeChange, NodeChange)],
     mount_path: &RelativePath,
 ) -> Result<Vec<(NodeChange, NodeChange)>, MergeError> {
     let source_path = link::pinned_source_path(pending.link_context.clone(), &pending.link_node)
         .await
         .forward::<MergeError>("resolving the path a conflicted link exposes")?;
 
-    let mut mounted = Vec::with_capacity(pending.context.conflicts.len());
-    for (from, to) in pending.context.conflicts.iter() {
+    let mut mounted = Vec::with_capacity(conflicts.len());
+    for (from, to) in conflicts {
         let (Some(from_mounted), Some(to_mounted)) = (
             mount_conflict_change(from, mount_path, &source_path).await,
             mount_conflict_change(to, mount_path, &source_path).await,
@@ -4284,15 +4289,17 @@ async fn record_link_merge_state(
         .map(drop)
 }
 
-/// Writes the conflict markers and sidecars of `pending` at the mount of its link, once its pin
-/// is staged, and reports each conflicted file.
+/// Writes the files both sides of `pending`'s merge changed at the mount of its link, once its pin
+/// is staged: the merged text where the merge resolved them, and conflict markers and sidecars
+/// where it did not. Reports each file left in conflict.
 ///
 /// The link's `RepositoryContext` shares its `path` with the parent, so absolute paths resolve
 /// below the mount while state block lookups stay in the link.
 async fn realize_link_conflicts(pending: &PendingConflictRealize) -> Result<(), MergeError> {
     let mount_path = RelativePath::from_str(&pending.link_path)
         .internal_with(|| format!("link not found: {}", pending.link_path))?;
-    let conflicts = Arc::new(mount_conflicts(pending, &mount_path).await?);
+    let conflicts =
+        Arc::new(mount_conflicts(pending, &pending.context.conflicts, &mount_path).await?);
     sync::realize_conflicts(
         pending.link_context.clone(),
         pending.context.state_base.clone(),
@@ -4307,7 +4314,19 @@ async fn realize_link_conflicts(pending: &PendingConflictRealize) -> Result<(), 
     .await
     .forward::<MergeError>("realizing link conflicts")?;
 
-    for (from, _to) in conflicts.iter() {
+    let mut unresolved = Vec::new();
+    for conflict in pending.context.conflicts.iter() {
+        if is_left_in_conflict(
+            &pending.link_context,
+            &pending.context.state_staged,
+            conflict.0.path(),
+        )
+        .await
+        {
+            unresolved.push(conflict.clone());
+        }
+    }
+    for (from, _to) in mount_conflicts(pending, &unresolved, &mount_path).await? {
         event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
             path: LoreString::from(from.path().as_str()),
         })
@@ -4513,7 +4532,7 @@ async fn finalize_main_merge(
         has_conflicts |= landed.outcome.has_conflicts;
         nested.absorb(landed.outcome);
     }
-    if has_conflicts && !dry_run {
+    if !dry_run {
         for pending in conflicts_at_every_mount(
             (&repository, &state_staged),
             pending_conflicts,
@@ -4524,6 +4543,8 @@ async fn finalize_main_merge(
         {
             realize_link_conflicts(&pending).await?;
         }
+    }
+    if has_conflicts && !dry_run {
         state_staged.set_merge_conflict();
     }
 
@@ -5954,12 +5975,7 @@ pub async fn emit_conflict_events(
     merge_type: MergeType,
 ) {
     for conflict in conflicts.iter() {
-        if let Ok(node) = state_staged
-            .find_node(repository.clone(), conflict.0.path().as_str())
-            .await
-            && (!node.is_staged_merge_conflict() || node.is_staged_merge_resolved())
-        {
-            // The file was auto resolved
+        if !is_left_in_conflict(&repository, state_staged, conflict.0.path()).await {
             continue;
         }
 
@@ -5987,6 +6003,18 @@ pub async fn emit_conflict_events(
             MergeType::None => {}
         }
     }
+}
+
+/// Whether the merge staged in `state_staged` left `path` in conflict rather than auto-merging it.
+async fn is_left_in_conflict(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &State,
+    path: &RelativePath,
+) -> bool {
+    !state_staged
+        .find_node(repository.clone(), path.as_str())
+        .await
+        .is_ok_and(|node| !node.is_staged_merge_conflict() || node.is_staged_merge_resolved())
 }
 
 /// The node a link to `link_repository` mounted before the merge, for an abort to return it to
