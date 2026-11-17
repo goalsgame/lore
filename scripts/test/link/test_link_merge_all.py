@@ -3175,11 +3175,13 @@ def test_link_merge_all_leaves_separate_edits_to_a_linked_file_that_is_not_text_
         ],
     )
 
+    before = urc.revision_info(check=True, no_pager=True).revision
+
     urc.branch_merge_start("feature-branch", message="Merge separate edits")
 
-    assert (
-        urc.revision_info(check=True, no_pager=True).message == "Main branch changes"
-    ), "A merge the working tree could not make was committed"
+    assert urc.revision_info(check=True, no_pager=True).revision == before, (
+        "A merge the working tree could not make was committed"
+    )
 
 
 @pytest.mark.smoke

@@ -920,8 +920,14 @@ async fn apply_prepared_merge(
             },
         current,
         resumed,
-        diff,
+        mut diff,
     } = merge;
+
+    if repository.is_link()
+        && let Some(current) = &current
+    {
+        mark_text_merges(&repository, current, &mut diff.conflicts).await?;
+    }
 
     lore_info!("Starting merge of branch {source_branch} revision {revision}");
     event::LoreEvent::BranchMergeStartBegin(LoreBranchMergeStartBeginEventData {
@@ -6003,6 +6009,48 @@ pub async fn emit_conflict_events(
             MergeType::None => {}
         }
     }
+}
+
+/// Flags each file both sides of a linked repository's merge changed that the link exposes at
+/// `current`, and whose edits merge as text, as auto-merged. One the link does not expose stays a
+/// conflict: nothing writes a merged file there.
+async fn mark_text_merges(
+    repository: &Arc<RepositoryContext>,
+    current: &NodeMapping,
+    conflicts: &mut [(NodeChange, NodeChange)],
+) -> Result<(), MergeError> {
+    for (change_from, change_to) in conflicts {
+        if change_from.to.mapping.repository.id != repository.id
+            || change_to.to.mapping.repository.id != repository.id
+            || !change_to.to.mapping.node.is_valid_node_id()
+        {
+            continue;
+        }
+        let exposed = current
+            .state
+            .node_path_below(repository.clone(), change_to.to.mapping.node, current.node)
+            .await
+            .forward::<MergeError>("finding a linked file below the exposed subtree")?
+            .is_some();
+        if !exposed {
+            continue;
+        }
+        let Some(conflict) =
+            crate::merge::text_conflict(change_from, change_to, crate::merge::TextRules::Exact)
+                .await
+                .forward::<MergeError>("reading a linked conflict's nodes")?
+        else {
+            continue;
+        };
+        if crate::merge::merge_conflict_as_text(&conflict)
+            .await
+            .forward::<MergeError>("merging a linked file as text")?
+            .is_some()
+        {
+            change_to.flags |= change::Flags::ConflictAutomerged;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the merge staged in `state_staged` left `path` in conflict rather than auto-merging it.
