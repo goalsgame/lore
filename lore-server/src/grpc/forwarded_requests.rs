@@ -174,7 +174,7 @@ impl CallerContext {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ForwardedRequestsSettings {
-    /// Maximum decoded response size for forwarded lock queries, in bytes.
+    /// Maximum decoded response size for forwarded lock service calls, in bytes.
     #[serde(default = "default_max_lock_response_bytes")]
     pub max_lock_response_bytes: usize,
     pub client: GrpcInternalClientSettings,

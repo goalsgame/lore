@@ -931,6 +931,7 @@ mod failed_checks {
             assert!(!mapped.message().contains("upstream detail"), "{from:?}");
         }
     }
+}
 
 mod authorize_create {
     use lore_server::auth::jwt::ResourcePermission as ClaimEntry;

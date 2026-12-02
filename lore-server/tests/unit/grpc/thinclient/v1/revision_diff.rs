@@ -1794,6 +1794,7 @@ async fn cross_branch_diff_defaults_to_three_way() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            lore_revision::state::allow_all_repositories(),
         ));
         let (feature_rev, main_rev2) = source_subsumed_by_target(&repository_context).await;
 
@@ -1831,6 +1832,7 @@ async fn two_way_request_compares_trees_across_branches() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            lore_revision::state::allow_all_repositories(),
         ));
         let (feature_rev, main_rev2) = source_subsumed_by_target(&repository_context).await;
 

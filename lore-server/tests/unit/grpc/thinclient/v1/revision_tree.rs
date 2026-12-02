@@ -813,6 +813,7 @@ async fn path_prefix_in_own_repository_needs_no_link_read() {
             immutable_store.clone(),
             mutable_store.clone(),
             repository,
+            lore_revision::state::allow_all_repositories(),
         ));
         let (_branch, signature) = push_branch_with_subdir(&repository_context).await;
 

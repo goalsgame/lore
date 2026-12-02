@@ -303,6 +303,8 @@ mod name_race {
             );
         }))
         .await;
+    }
+}
 
 mod name_scoped_token {
     use std::sync::Arc;
@@ -385,6 +387,7 @@ mod name_scoped_token {
                         immutable_store,
                         mutable_store,
                         repository,
+                        lore_revision::state::allow_all_repositories(),
                     ),
                 );
                 assert!(

@@ -632,6 +632,8 @@ mod store_limit_narrowing {
         let mut zero = configured(Some(0), None);
         narrow_environment_to_stores(&mut zero, Some(100), None);
         assert_eq!(query_limit(&zero), Some(100));
+    }
+}
 
 /// The sequence between a shutdown signal and the endpoints closing.
 mod drain_then_close {

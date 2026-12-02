@@ -2114,6 +2114,9 @@ async fn overlapping_link_mount_reports_staged_links() {
                     "the link mount overlapping {path}"
                 );
             }
+        })
+        .await;
+}
 
 /// Staging a file below a link reads the pinned state from the linked repository's partition,
 /// which a store isolating partitions holds it under alone.
@@ -2193,6 +2196,7 @@ async fn staging_below_a_link_reads_the_pinned_state_from_the_linked_repository(
                 seeded,
                 in_memory::metadata_on(branch),
                 current,
+                Hash::default(),
                 branch,
             )
             .await
