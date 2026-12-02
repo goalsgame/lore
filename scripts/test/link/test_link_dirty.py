@@ -13,6 +13,7 @@ from link_helpers import (
     committed_link_pin,
     link_pin,
     make_parent_with_link,
+    make_repo,
     push_revision,
     update_link,
 )
@@ -321,6 +322,8 @@ def test_link_switch_drops_the_dirty_marker_of_a_linked_file_it_restores(
     assert status_by_path(parent_repo) == {}, (
         "the restored linked file must stay unmarked"
     )
+
+
 @pytest.mark.parametrize("source_path", ["/", "/mounted"])
 def test_link_status_scan_of_the_mount_itself_compares_against_the_link(
     new_lore_repo, source_path
