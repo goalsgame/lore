@@ -607,32 +607,30 @@ mod resolve {
         const READ_CAP: usize = 1400;
         const CHUNK_CAP: usize = 16384;
 
-        for seed in CHAOS_SEEDS {
-            for v4 in [false, true] {
-                let mut chaos = Chaos::new(seed);
-                let messages = chaos_messages(&mut chaos, MESSAGE_COUNT, v4, MAX_PAYLOAD);
-                let stream = encode_all(&messages);
+        each_chaos_case(|seed, v4| {
+            let mut chaos = Chaos::new(seed);
+            let messages = chaos_messages(&mut chaos, MESSAGE_COUNT, v4, MAX_PAYLOAD);
+            let stream = encode_all(&messages);
 
-                let mut expected: Vec<Flat> = messages.iter().map(flatten_expected).collect();
-                expected.sort();
+            let mut expected: Vec<Flat> = messages.iter().map(flatten_expected).collect();
+            expected.sort();
 
-                for arrival in [ChaosArrival::InOrder, ChaosArrival::NearbySwaps] {
-                    let mut chunks = into_random_chunks(&mut chaos, &stream, READ_CAP);
-                    deliver(&mut chaos, &mut chunks, arrival);
+            for arrival in [ChaosArrival::InOrder, ChaosArrival::NearbySwaps] {
+                let mut chunks = into_random_chunks(&mut chaos, &stream, READ_CAP);
+                deliver(&mut chaos, &mut chunks, arrival);
 
-                    assert_assemblers_agree(
-                        header_size(v4),
-                        CHUNK_CAP,
-                        &chunks,
-                        &expected,
-                        &format!(
-                            "seed {seed:#018x}, v4 {v4}, {arrival:?}, {} bytes",
-                            stream.len()
-                        ),
-                    );
-                }
+                assert_assemblers_agree(
+                    header_size(v4),
+                    CHUNK_CAP,
+                    &chunks,
+                    &expected,
+                    &format!(
+                        "seed {seed:#018x}, v4 {v4}, {arrival:?}, {} bytes",
+                        stream.len()
+                    ),
+                );
             }
-        }
+        });
     }
 
     /// The same property under total reordering, where every chunk but the first has to be
@@ -645,27 +643,38 @@ mod resolve {
         const READ_CAP: usize = 256;
         const CHUNK_CAP: usize = 4096;
 
-        for seed in CHAOS_SEEDS {
-            for v4 in [false, true] {
-                let mut chaos = Chaos::new(seed);
-                let messages = chaos_messages(&mut chaos, MESSAGE_COUNT, v4, MAX_PAYLOAD);
-                let stream = encode_all(&messages);
+        each_chaos_case(|seed, v4| {
+            let mut chaos = Chaos::new(seed);
+            let messages = chaos_messages(&mut chaos, MESSAGE_COUNT, v4, MAX_PAYLOAD);
+            let stream = encode_all(&messages);
 
-                let mut chunks = into_random_chunks(&mut chaos, &stream, READ_CAP);
-                deliver(&mut chaos, &mut chunks, ChaosArrival::FullShuffle);
+            let mut chunks = into_random_chunks(&mut chaos, &stream, READ_CAP);
+            deliver(&mut chaos, &mut chunks, ChaosArrival::FullShuffle);
 
-                let mut expected: Vec<Flat> = messages.iter().map(flatten_expected).collect();
-                expected.sort();
+            let mut expected: Vec<Flat> = messages.iter().map(flatten_expected).collect();
+            expected.sort();
 
-                assert_assemblers_agree(
-                    header_size(v4),
-                    CHUNK_CAP,
-                    &chunks,
-                    &expected,
-                    &format!("seed {seed:#018x}, v4 {v4}, {} bytes", stream.len()),
-                );
+            assert_assemblers_agree(
+                header_size(v4),
+                CHUNK_CAP,
+                &chunks,
+                &expected,
+                &format!("seed {seed:#018x}, v4 {v4}, {} bytes", stream.len()),
+            );
+        });
+    }
+
+    /// Runs `case` for each of [`CHAOS_SEEDS`] with each header version, each on a thread of its
+    /// own, so that the cases run in parallel. A case that panics fails the test.
+    fn each_chaos_case(case: impl Fn(u64, bool) + Sync) {
+        std::thread::scope(|scope| {
+            for seed in CHAOS_SEEDS {
+                for v4 in [false, true] {
+                    let case = &case;
+                    scope.spawn(move || case(seed, v4));
+                }
             }
-        }
+        });
     }
 
     /// Payload sizes that land exactly on a chunk boundary, and payloads large enough to span
@@ -1359,5 +1368,91 @@ mod resolve {
                 one_message(&second)
             );
         }
+    }
+}
+
+mod resolve_arrived_into {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn chunk(stream: &[u8], range: std::ops::Range<usize>) -> Chunk {
+        Chunk {
+            offset: range.start as u64,
+            bytes: Bytes::copy_from_slice(&stream[range]),
+        }
+    }
+
+    #[test]
+    fn a_header_is_dated_from_the_chunk_completing_it() {
+        let message = WireMessage::success(9, 1, 0, false, vec![0xab; 32]);
+        let stream = encode_all(std::slice::from_ref(&message));
+        let first = Instant::now();
+        let second = first + Duration::from_millis(5);
+        let last = second + Duration::from_millis(5);
+        let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+        let mut messages = Vec::new();
+
+        for (range, arrived) in [
+            (0..COMMAND_HEADER_SIZE / 2, first),
+            (COMMAND_HEADER_SIZE / 2..COMMAND_HEADER_SIZE + 4, second),
+            (COMMAND_HEADER_SIZE + 4..stream.len(), last),
+        ] {
+            chunker
+                .resolve_arrived_into(chunk(&stream, range), Some(arrived), &mut messages)
+                .expect("a valid stream");
+        }
+
+        let [message] = messages.as_slice() else {
+            panic!("expected one message, got {messages:?}");
+        };
+        assert_eq!(message.header_at, Some(second));
+    }
+
+    #[test]
+    fn a_header_arriving_ahead_of_the_one_before_it_is_dated_when_that_one_completes() {
+        let earlier = WireMessage::success(9, 1, 0, false, vec![0xab; 32]);
+        let later = WireMessage::success(9, 2, 0, false, vec![0xcd; 32]);
+        let stream = encode_all(&[earlier.clone(), later]);
+        let split = COMMAND_HEADER_SIZE + earlier.payload.len();
+        let first = Instant::now();
+        let second = first + Duration::from_millis(5);
+        let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+        let mut messages = Vec::new();
+
+        chunker
+            .resolve_arrived_into(
+                chunk(&stream, split..stream.len()),
+                Some(first),
+                &mut messages,
+            )
+            .expect("a valid stream");
+        chunker
+            .resolve_arrived_into(chunk(&stream, 0..split), Some(second), &mut messages)
+            .expect("a valid stream");
+
+        let header_times: Vec<_> = messages
+            .iter()
+            .map(|message| (message.header.command_id, message.header_at))
+            .collect();
+        assert_eq!(header_times, vec![(1, Some(second)), (2, Some(second))]);
+    }
+
+    #[test]
+    fn resolving_without_arrival_times_dates_nothing() {
+        let message = WireMessage::success(9, 1, 0, false, vec![0xab; 32]);
+        let stream = encode_all(std::slice::from_ref(&message));
+        let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+        let mut messages = Vec::new();
+
+        chunker
+            .resolve_into(chunk(&stream, 0..stream.len()), &mut messages)
+            .expect("a valid stream");
+
+        let [message] = messages.as_slice() else {
+            panic!("expected one message, got {messages:?}");
+        };
+        assert_eq!(message.header_at, None);
     }
 }

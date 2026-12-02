@@ -717,6 +717,33 @@ async fn an_external_directory_the_provider_cannot_read_fails_the_mount() {
     }
 }
 
+/// A mount over an external directory whose root is missing fails, and makes neither the root nor
+/// the external directory.
+#[tokio::test]
+async fn a_mount_in_a_missing_root_makes_no_root() {
+    let fixture = fuse_fixture::committed(&[("keep.txt", b"k")]).await;
+    let host = TempDir::new("lore-fuse-filesystem-state-missing-root-");
+    let root = host.path().join("root");
+
+    let result = LORE_CONTEXT
+        .scope(
+            fuse_fixture::setup_test_execution(),
+            FuseFilesystem::new_writable(
+                fixture.repository.clone(),
+                fixture.state.clone(),
+                attr_context(),
+                &root.join("instance"),
+            ),
+        )
+        .await;
+
+    match result {
+        Ok(_) => panic!("the mount succeeded"),
+        Err(error) => assert!(error.is_internal(), "{error}"),
+    }
+    assert!(!root.exists(), "the root isn't made");
+}
+
 #[tokio::test]
 async fn a_write_directory_over_a_tracked_file_replaces_it() {
     let fixture = fuse_fixture::committed(&[("x", b"file")]).await;
@@ -773,5 +800,78 @@ async fn a_write_symlink_over_a_tracked_file_modifies_it() {
         f.address.context,
         node(&fixture.state, repository, "f").await.address.context,
         "f keeps its file id"
+    );
+}
+
+/// `fixture`'s revision with the file at `path` given the unmergeability decision `decision`,
+/// stored and read back.
+async fn with_decision(
+    fixture: &fuse_fixture::FuseFixture,
+    path: &str,
+    decision: u16,
+) -> Arc<State> {
+    let repository = &fixture.repository;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let state = &fixture.state;
+            let (node_id, node) = node_at(state, repository, path)
+                .await
+                .expect("the revision holds the file");
+            let block = state
+                .block(
+                    repository.clone(),
+                    lore_revision::node::NodeBlock::index(node_id),
+                )
+                .await
+                .expect("the file's block");
+            assert!(
+                state.node_change_in_place(
+                    &block,
+                    node_id,
+                    (node.parent, node.name_hash),
+                    |held| {
+                        held.set_mode(held.mode | decision);
+                        true
+                    }
+                ),
+                "the file takes the decision"
+            );
+            let revision = state
+                .serialize(repository.clone(), &fixture.write_token)
+                .await
+                .expect("the revision stores");
+            State::deserialize(repository.clone(), revision)
+                .await
+                .expect("the revision reads back")
+        })
+        .await
+}
+
+/// A tracked file under `write/` takes the host file's executable bit and keeps the decision its
+/// node holds, which the host file can't hold.
+#[tokio::test]
+async fn a_tracked_file_under_write_keeps_its_unmergeability_decision() {
+    let fixture = fuse_fixture::committed(&[("dir/tracked.txt", b"old")]).await;
+    let decided = with_decision(&fixture, "dir/tracked.txt", NodeFileMode::UNMERGEABLE).await;
+    let external = External::new();
+    external.executable("dir/tracked.txt", b"changed");
+
+    let fs = LORE_CONTEXT
+        .scope(
+            fuse_fixture::setup_test_execution(),
+            FuseFilesystem::new_writable(
+                fixture.repository.clone(),
+                decided,
+                attr_context(),
+                external.path(),
+            ),
+        )
+        .await
+        .expect("writable provider construction");
+    let modified = node(&fs.state(), &fixture.repository, "dir/tracked.txt").await;
+    assert!(modified.is_dirty_modify(), "flags {:#x}", modified.flags);
+    assert_eq!(
+        modified.mode,
+        NodeFileMode::UNMERGEABLE | NodeFileMode::Executable.bits()
     );
 }

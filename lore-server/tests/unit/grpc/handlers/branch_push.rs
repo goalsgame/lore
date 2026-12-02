@@ -9,12 +9,15 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_base::types::TypedBytes as _;
 use lore_revision::branch;
 use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
+use lore_revision::change::FileAction;
 use lore_revision::commit::commit_in_memory_revision;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
+use lore_revision::node::NodeDelta;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
@@ -23,6 +26,8 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::state;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
+use lore_revision::state::allow_all_repositories;
+use lore_revision::util::request_tracker::CollectStep;
 use lore_revision::util::request_tracker::StoreRequestTracker;
 use lore_server::grpc::get_write_token;
 use lore_server::grpc::handlers::branch_push::*;
@@ -231,9 +236,9 @@ async fn add_staged(
 /// A change a revision [`commit_files`] commits makes.
 #[derive(Clone, Copy)]
 enum Change {
-    /// Adds a file holding its path, at most one directory deep, with its directory. The file's
-    /// identity derives from its path, so two revisions adding a file at one path add the same
-    /// file.
+    /// Adds a file holding its path, at most one directory deep, with its directory, which takes
+    /// mode 0, the mode staging gives a directory. The file's identity derives from its path, so
+    /// two revisions adding a file at one path add the same file.
     Add(&'static str),
     /// Deletes the file at the path.
     Delete(&'static str),
@@ -260,7 +265,6 @@ async fn add_file(repository: &Arc<RepositoryContext>, state: &State, path: &str
             Ok(link) if link.is_valid() => link.node,
             _ => {
                 let node = Node {
-                    mode: 0o755,
                     name_hash: lore_storage::hash::hash_string(directory),
                     ..Default::default()
                 };
@@ -347,6 +351,7 @@ async fn commit_files(
         state,
         metadata,
         parent,
+        Hash::default(),
         branch,
     )
     .await
@@ -453,6 +458,7 @@ async fn push_linear_revisions(
         let state = serialize_revision(repository, branch, parent, Hash::default(), number).await;
         parent = push(
             repository.clone(),
+            None,
             branch,
             state.revision(),
             crate::util::test_support::PUSH_ANY,
@@ -460,7 +466,11 @@ async fn push_linear_revisions(
             false,
             DEFAULT_HISTORY_STEP_SIZE,
             RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push revision")
@@ -498,6 +508,7 @@ async fn push_jump_revision(
 
     let result = push(
         repository.clone(),
+        None,
         branch,
         state.revision(),
         crate::util::test_support::PUSH_ANY,
@@ -505,7 +516,11 @@ async fn push_jump_revision(
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("push jump revision");
@@ -628,6 +643,9 @@ mod push {
     use lore_revision::node::NodeFileMetadata;
     use lore_revision::node::NodeFileMetadataBlock;
     use lore_revision::node::node_to_file_metadata;
+    use lore_revision::repository::prefetch::PrefetchCounts;
+    use lore_revision::store::composite::CompositeStoreBuilder;
+    use lore_storage::ImmutableStore;
 
     use super::*;
 
@@ -644,6 +662,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 repository_id,
+                allow_all_repositories(),
             ));
 
             let write_token = get_write_token();
@@ -667,6 +686,7 @@ mod push {
 
             let result = push(
                 repository_context,
+                None,
                 branch_id,
                 nonexistent_revision,
                 crate::util::test_support::PUSH_ANY,
@@ -674,7 +694,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await;
 
@@ -704,11 +724,13 @@ mod push {
                 peer_store.clone(),
                 peer_mutable,
                 repository_id,
+                allow_all_repositories(),
             ));
             let repository = Arc::new(RepositoryContext::new_server_context(
                 store.clone(),
                 mutable_store,
                 repository_id,
+                allow_all_repositories(),
             ));
 
             let branch = create_test_branch(&repository).await;
@@ -718,6 +740,7 @@ mod push {
 
             let Err(status) = push(
                 repository,
+                None,
                 branch,
                 state.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -725,7 +748,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -766,11 +789,13 @@ mod push {
                 peer_store.clone(),
                 peer_mutable,
                 repository_id,
+                allow_all_repositories(),
             ));
             let repository = Arc::new(RepositoryContext::new_server_context(
                 store.clone(),
                 mutable_store,
                 repository_id,
+                allow_all_repositories(),
             ));
 
             let branch = create_test_branch(&repository).await;
@@ -781,6 +806,7 @@ mod push {
 
             let Err(status) = push(
                 repository,
+                None,
                 branch,
                 state.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -788,7 +814,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -827,11 +853,13 @@ mod push {
                 peer_store.clone(),
                 peer_mutable,
                 repository_id,
+                allow_all_repositories(),
             ));
             let repository = Arc::new(RepositoryContext::new_server_context(
                 store.clone(),
                 mutable_store,
                 repository_id,
+                allow_all_repositories(),
             ));
 
             let branch = create_test_branch(&repository).await;
@@ -845,6 +873,7 @@ mod push {
 
             let Err(status) = push(
                 repository,
+                None,
                 branch,
                 merge.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -852,7 +881,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -894,11 +923,13 @@ mod push {
                 peer_store.clone(),
                 peer_mutable,
                 repository_id,
+                allow_all_repositories(),
             ));
             let repository = Arc::new(RepositoryContext::new_server_context(
                 store.clone(),
                 mutable_store,
                 repository_id,
+                allow_all_repositories(),
             ));
 
             let branch = create_test_branch(&repository).await;
@@ -917,6 +948,7 @@ mod push {
 
             let Err(status) = push(
                 repository,
+                None,
                 branch,
                 merge.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -924,7 +956,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -955,6 +987,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
 
@@ -986,6 +1019,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
 
@@ -1018,6 +1052,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
 
@@ -1048,6 +1083,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
 
@@ -1093,14 +1129,20 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
             let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=1).await;
             let state = serialize_revision(&repository, branch, chain[0], Hash::default(), 2).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
+                None,
                 branch,
                 state.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -1133,6 +1175,15 @@ mod push {
                 collect + exist <= verify,
                 "{collect:?} + {exist:?} within {verify:?}"
             );
+            let steps = summary
+                .verify_collect_steps
+                .expect("the walk's steps are timed");
+            for step in CollectStep::ALL {
+                let finished = steps
+                    .finished(step)
+                    .unwrap_or_else(|| panic!("{} finished in {steps}", step.label()));
+                assert!(finished <= collect, "{} within the walk", step.label());
+            }
             let commit = summary
                 .phase_duration(PushPhase::Commit)
                 .expect("the head is stored");
@@ -1157,6 +1208,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
             let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=1).await;
@@ -1212,9 +1264,14 @@ mod push {
                 .await
                 .expect("serialize state");
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
+                None,
                 branch,
                 state.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -1245,6 +1302,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
             let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=2).await;
@@ -1261,9 +1319,14 @@ mod push {
             )
             .await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
+                None,
                 branch,
                 divergent.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -1299,6 +1362,7 @@ mod push {
     ) -> PushResult {
         push(
             repository.clone(),
+            None,
             branch,
             revision,
             crate::util::test_support::PUSH_ANY,
@@ -1306,7 +1370,11 @@ mod push {
             true,
             DEFAULT_HISTORY_STEP_SIZE,
             RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push with a fast-forward merge")
@@ -1324,6 +1392,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
             let base = commit_files(
@@ -1363,6 +1432,154 @@ mod push {
         .await;
     }
 
+    /// The path, action and flags of each entry of the delta of `revision`, each failing the test
+    /// where it names a node the revision does not hold at its path. A deleted node is left out.
+    async fn delta_paths(
+        repository: &Arc<RepositoryContext>,
+        revision: Hash,
+    ) -> Vec<(String, u16, u16)> {
+        let state = State::deserialize(repository.clone(), revision)
+            .await
+            .expect("load the revision");
+        let delta = state
+            .delta_block(repository.clone())
+            .await
+            .expect("read the delta")
+            .to_aligned::<NodeDelta>();
+        let mut entries = Vec::new();
+        for entry in delta.as_type_slice::<NodeDelta>() {
+            if entry.action == FileAction::Delete as u16 {
+                continue;
+            }
+            let path = state
+                .node_path(repository.clone(), entry.node)
+                .await
+                .expect("read a delta path");
+            assert_eq!(
+                node_at(repository, &state, path.as_str()).await,
+                entry.node,
+                "the delta names {} at {path}",
+                entry.node
+            );
+            entries.push((path.clone(), entry.action, entry.flags));
+        }
+        entries
+    }
+
+    /// The revisions the first-parent and the second-parent history of the file at `path` name in
+    /// `revision`.
+    async fn history_of(
+        repository: &Arc<RepositoryContext>,
+        revision: Hash,
+        path: &str,
+    ) -> [Hash; 2] {
+        let state = State::deserialize(repository.clone(), revision)
+            .await
+            .expect("load the revision");
+        let metadata_node = node_to_file_metadata(node_at(repository, &state, path).await);
+        let block = state
+            .block_file_metadata(
+                repository.clone(),
+                NodeFileMetadataBlock::index(metadata_node),
+            )
+            .await
+            .expect("read the file metadata");
+        block
+            .read()
+            .node(NodeFileMetadata::index(metadata_node))
+            .revision
+    }
+
+    /// A fast-forward merge commits the merge as `lore branch merge` commits it: the moved file
+    /// keeps its node, the delta is the merge's own, naming the nodes the merge revision holds and
+    /// recording the move, the add and the add both sides make alike as merged, and the file
+    /// history names the latest revision for the file it added and the pushed revision for the file
+    /// the push added.
+    #[tokio::test]
+    async fn a_fast_forward_merge_records_its_own_delta_and_the_history_of_both_lines() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let base = commit_files(
+                &repository,
+                branch,
+                Hash::default(),
+                &[Change::Add("dir/a.txt"), Change::Add("other.txt")],
+            )
+            .await;
+            let latest = commit_files(
+                &repository,
+                branch,
+                base,
+                &[Change::Add("dir/l.txt"), Change::Add("same.txt")],
+            )
+            .await;
+            let incoming = commit_unpushed(
+                &repository,
+                branch,
+                base,
+                &[
+                    Change::Move("dir/a.txt", "dir/z.txt"),
+                    Change::Add("dir/p.txt"),
+                    Change::Add("same.txt"),
+                ],
+            )
+            .await;
+
+            let result = push_merging(&repository, branch, incoming).await;
+            assert!(result.fast_forward_merged);
+            let merged = result.revision;
+
+            let latest_state = State::deserialize(repository.clone(), latest)
+                .await
+                .expect("load the latest revision");
+            let merged_state = State::deserialize(repository.clone(), merged)
+                .await
+                .expect("load the merged revision");
+            assert_eq!(
+                node_at(&repository, &merged_state, "dir/z.txt").await,
+                node_at(&repository, &latest_state, "dir/a.txt").await
+            );
+
+            let merge = lore_revision::change::Flags::Merge.bits();
+            let delta = delta_paths(&repository, merged).await;
+            for (path, action) in [
+                ("dir/z.txt", Some(FileAction::Move)),
+                ("dir/p.txt", Some(FileAction::Add)),
+                ("same.txt", None),
+            ] {
+                assert!(
+                    delta.iter().any(|(at, recorded, flags)| at == path
+                        && action.is_none_or(|action| *recorded == action as u16)
+                        && flags & merge != 0),
+                    "{path} in {delta:?}"
+                );
+            }
+            assert!(
+                !delta.iter().any(|(at, _, _)| at == "dir/l.txt"),
+                "{delta:?}"
+            );
+
+            assert_eq!(
+                history_of(&repository, merged, "dir/l.txt").await[0],
+                latest
+            );
+            assert_eq!(
+                history_of(&repository, merged, "dir/p.txt").await[1],
+                incoming
+            );
+        }))
+        .await;
+    }
+
     /// A push moving a file that a fast-forward merge at the latest revision deleted is declined:
     /// the merge revision's parents and branch reach the 3-way diff as a client's would.
     #[tokio::test]
@@ -1375,6 +1592,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
             let base = commit_files(
@@ -1415,6 +1633,7 @@ mod push {
                 immutable_store,
                 mutable_store,
                 random::<RepositoryId>(),
+                allow_all_repositories(),
             ));
             let branch = create_test_branch(&repository).await;
             let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=2).await;
@@ -1428,9 +1647,14 @@ mod push {
             )
             .await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
+                None,
                 branch,
                 stale.revision(),
                 crate::util::test_support::PUSH_ANY,
@@ -1450,6 +1674,360 @@ mod push {
         }))
         .await;
     }
+
+    /// A context for `repository` over a composite of an empty local tier in front of `holding`,
+    /// and that local tier.
+    async fn behind_an_empty_local_tier(
+        holding: Arc<dyn ImmutableStore>,
+        mutable: Arc<dyn lore_storage::MutableStore>,
+        repository: RepositoryId,
+    ) -> (Arc<RepositoryContext>, Arc<dyn ImmutableStore>) {
+        let local = lore_storage::local::immutable_store::create(
+            None::<&str>,
+            lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
+            false,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("local tier");
+        let composite: Arc<dyn ImmutableStore> = Arc::new(
+            CompositeStoreBuilder::default()
+                .with_durable("holding".to_string(), holding)
+                .expect("durable tier")
+                .with_local("local".to_string(), local.clone())
+                .expect("local tier")
+                .build()
+                .expect("composite store"),
+        );
+        let context = Arc::new(RepositoryContext::new_server_context(
+            composite,
+            mutable,
+            repository,
+            allow_all_repositories(),
+        ));
+        (context, local)
+    }
+
+    /// A push given a local tier starts a prefetch beside its verification's walk, and none for a
+    /// merge when it merges nothing. What the prefetch fetches is not asserted: the walk can end
+    /// first and drop it at any point.
+    #[tokio::test]
+    async fn a_push_prefetches_beside_its_verification() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let id = random::<RepositoryId>();
+            let holding = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&holding).await;
+            let chain = push_linear_revisions(&holding, branch, Hash::default(), 1..=1).await;
+            let state = serialize_revision_adding_a_file(
+                &holding,
+                branch,
+                chain[0],
+                Hash::default(),
+                2,
+                "file.txt",
+            )
+            .await;
+            let (repository, local) =
+                behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
+
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
+            let result = push(
+                repository,
+                Some(&local),
+                branch,
+                state.revision(),
+                crate::util::test_support::PUSH_ANY,
+                false,
+                false,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+                &mut report,
+            )
+            .await
+            .expect("push onto the head");
+            assert!(result.success);
+
+            let summary = report.summary();
+            assert_eq!(
+                summary.verify_prefetch.runs, 1,
+                "{}",
+                summary.verify_prefetch
+            );
+            assert_eq!(summary.merge_prefetch, PrefetchCounts::default());
+        }))
+        .await;
+    }
+
+    /// A push given no local tier runs no prefetch, though its store is a composite.
+    #[tokio::test]
+    async fn a_push_given_no_local_tier_prefetches_nothing() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let id = random::<RepositoryId>();
+            let holding = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&holding).await;
+            let chain = push_linear_revisions(&holding, branch, Hash::default(), 1..=2).await;
+            let divergent = serialize_revision_adding_a_file(
+                &holding,
+                branch,
+                chain[0],
+                Hash::default(),
+                2,
+                "merged.txt",
+            )
+            .await;
+            let (repository, _local) =
+                behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
+
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
+            let result = push(
+                repository,
+                None,
+                branch,
+                divergent.revision(),
+                crate::util::test_support::PUSH_ANY,
+                false,
+                true,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+                &mut report,
+            )
+            .await
+            .expect("fast-forward merge");
+            assert!(result.fast_forward_merged);
+
+            let summary = report.summary();
+            assert_eq!(
+                (summary.verify_prefetch, summary.merge_prefetch),
+                (PrefetchCounts::default(), PrefetchCounts::default())
+            );
+        }))
+        .await;
+    }
+
+    /// A fast-forward merge given a local tier starts a prefetch beside its diff. What the prefetch
+    /// fetches is not asserted: the diff can end first and drop it at any point.
+    #[tokio::test]
+    async fn a_fast_forward_merge_prefetches_beside_its_diff() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let id = random::<RepositoryId>();
+            let holding = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&holding).await;
+            let chain = push_linear_revisions(&holding, branch, Hash::default(), 1..=2).await;
+            // Rooted at revision 1 while the head is at 2, so the push has to merge.
+            let divergent = serialize_revision_adding_a_file(
+                &holding,
+                branch,
+                chain[0],
+                Hash::default(),
+                2,
+                "merged.txt",
+            )
+            .await;
+            let (repository, local) =
+                behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
+
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
+            let result = push(
+                repository,
+                Some(&local),
+                branch,
+                divergent.revision(),
+                crate::util::test_support::PUSH_ANY,
+                false,
+                true,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+                &mut report,
+            )
+            .await
+            .expect("fast-forward merge");
+            assert!(result.fast_forward_merged);
+
+            let summary = report.summary();
+            assert_eq!(summary.merge_prefetch.runs, 1, "{}", summary.merge_prefetch);
+        }))
+        .await;
+    }
+}
+
+mod cancelled_push {
+    use lore_revision::runtime::Cancellation;
+    use lore_server::test_util::PushStep;
+    use lore_server::test_util::step_push;
+    use lore_server::util::core_hop::with_request_cancellation;
+    use lore_server::util::setup_execution;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_push_answers_cancelled_and_leaves_the_head() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=1).await;
+            let state = serialize_revision(&repository, branch, chain[0], Hash::default(), 2).await;
+
+            let cancellation = Cancellation::new();
+            cancellation.cancel();
+            let cancelled = with_request_cancellation(cancellation, async {
+                setup_execution("test", String::default(), String::default())
+            })
+            .await;
+
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
+            let result = LORE_CONTEXT
+                .scope(
+                    cancelled,
+                    push(
+                        repository.clone(),
+                        None,
+                        branch,
+                        state.revision(),
+                        crate::util::test_support::PUSH_ANY,
+                        false,
+                        false,
+                        DEFAULT_HISTORY_STEP_SIZE,
+                        RevisionListAcceleration::default(),
+                        &mut report,
+                    ),
+                )
+                .await;
+            let Err(status) = result else {
+                panic!("a cancelled push stops before it moves the head");
+            };
+            assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+
+            let head = branch::load_latest(repository.clone(), branch)
+                .await
+                .expect("the branch has a head");
+            assert_eq!(head, chain[0], "the head stays where it was");
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_push_cancelled_once_its_merge_is_diffed_writes_no_merge() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=2).await;
+            // Rooted at revision 1 while the latest is 2, so the push has to merge.
+            let divergent = serialize_revision_adding_a_file(
+                &repository,
+                branch,
+                chain[0],
+                Hash::default(),
+                2,
+                "merged.txt",
+            )
+            .await;
+
+            let cancellation = Cancellation::new();
+            let request = with_request_cancellation(cancellation.clone(), async {
+                setup_execution("test", String::default(), String::default())
+            })
+            .await;
+            let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+            let resume = Arc::new(tokio::sync::Notify::new());
+
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
+            let pushing = LORE_CONTEXT.scope(
+                request,
+                step_push(
+                    reached_tx,
+                    resume.clone(),
+                    push(
+                        repository.clone(),
+                        None,
+                        branch,
+                        divergent.revision(),
+                        crate::util::test_support::PUSH_ANY,
+                        false,
+                        true,
+                        DEFAULT_HISTORY_STEP_SIZE,
+                        RevisionListAcceleration::default(),
+                        &mut report,
+                    ),
+                ),
+            );
+            let cancelling = async {
+                assert_eq!(reached.recv().await, Some(PushStep::MergeDiffed));
+                cancellation.cancel();
+                resume.notify_one();
+            };
+            let (result, ()) = tokio::join!(pushing, cancelling);
+            let Err(status) = result else {
+                panic!("a push cancelled before its merge is applied stops");
+            };
+            assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+
+            let latest = branch::load_latest(repository.clone(), branch)
+                .await
+                .expect("the branch has a latest revision");
+            assert_eq!(latest, chain[1], "no merge is stored");
+        }))
+        .await;
+    }
 }
 
 mod push_outcome_of {
@@ -1457,16 +2035,46 @@ mod push_outcome_of {
 
     #[test]
     fn a_push_that_returned_is_declined_ahead_of_errored_and_completed_otherwise() {
-        assert_eq!(PushOutcome::of(true, true, true), PushOutcome::Declined);
-        assert_eq!(PushOutcome::of(true, true, false), PushOutcome::Declined);
-        assert_eq!(PushOutcome::of(true, false, true), PushOutcome::Error);
-        assert_eq!(PushOutcome::of(true, false, false), PushOutcome::Completed);
+        assert_eq!(
+            PushOutcome::of(true, true, PushFailure::Error),
+            PushOutcome::Declined
+        );
+        assert_eq!(
+            PushOutcome::of(true, true, PushFailure::None),
+            PushOutcome::Declined
+        );
+        assert_eq!(
+            PushOutcome::of(true, false, PushFailure::Error),
+            PushOutcome::Error
+        );
+        assert_eq!(
+            PushOutcome::of(true, false, PushFailure::None),
+            PushOutcome::Completed
+        );
+    }
+
+    #[test]
+    fn a_push_that_returned_a_cancellation_is_cancelled() {
+        assert_eq!(
+            PushOutcome::of(true, false, PushFailure::Cancelled),
+            PushOutcome::Cancelled
+        );
+        assert_eq!(
+            PushOutcome::of(true, true, PushFailure::Cancelled),
+            PushOutcome::Declined
+        );
     }
 
     #[test]
     fn a_push_dropped_before_it_returned_is_cancelled_whatever_it_had_set() {
-        assert_eq!(PushOutcome::of(false, false, false), PushOutcome::Cancelled);
-        assert_eq!(PushOutcome::of(false, true, true), PushOutcome::Cancelled);
+        assert_eq!(
+            PushOutcome::of(false, false, PushFailure::None),
+            PushOutcome::Cancelled
+        );
+        assert_eq!(
+            PushOutcome::of(false, true, PushFailure::Error),
+            PushOutcome::Cancelled
+        );
     }
 }
 
@@ -1477,7 +2085,11 @@ mod summary {
 
     #[tokio::test(start_paused = true)]
     async fn a_phase_entered_again_accumulates_and_time_after_finishing_is_not_counted() {
-        let mut report = PushReport::new(PushHandler::V1, Default::default());
+        let mut report = PushReport::new(
+            PushHandler::V1,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
         // A merge whose swap loses goes back to merging onto the new head.
         report.enter(PushPhase::FastForwardMerge);
@@ -1514,7 +2126,11 @@ mod summary {
     /// snapshot names the phase it was cut off in and counts that phase up to the drop.
     #[tokio::test(start_paused = true)]
     async fn an_unfinished_report_counts_its_running_phase_up_to_the_snapshot() {
-        let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+        let mut report = PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
         report.enter(PushPhase::Verify);
         tokio::time::advance(Duration::from_secs(7)).await;
@@ -1551,6 +2167,7 @@ mod collect_new_addresses {
                 immutable_store,
                 mutable_store,
                 repository_id,
+                allow_all_repositories(),
             ));
 
             let branch = create_test_branch(&repository).await;
@@ -1573,7 +2190,9 @@ mod collect_new_addresses {
                 parent.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against the first parent");
@@ -1582,7 +2201,9 @@ mod collect_new_addresses {
                 other.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against the second parent");
@@ -1597,7 +2218,9 @@ mod collect_new_addresses {
                 parent,
                 Some(other.clone()),
                 merge.clone(),
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against both parents");
@@ -1640,11 +2263,13 @@ mod collect_new_addresses {
                 peer_store.clone(),
                 peer_mutable,
                 repository_id,
+                allow_all_repositories(),
             ));
             let repository = Arc::new(RepositoryContext::new_server_context(
                 store.clone(),
                 mutable_store,
                 repository_id,
+                allow_all_repositories(),
             ));
 
             let branch = create_test_branch(&repository).await;
@@ -1675,7 +2300,9 @@ mod collect_new_addresses {
                 parent.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("the first parent has to be walkable");
@@ -1685,7 +2312,9 @@ mod collect_new_addresses {
                 parent,
                 Some(other),
                 merge,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             else {
@@ -1760,6 +2389,7 @@ mod push_protected_action {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 repository_id,
+                allow_all_repositories(),
             ));
             let main = create_test_branch(&repository).await;
             if protected {
@@ -1783,11 +2413,14 @@ mod push_protected_action {
             let mut request = tier.with_token(request, repository_id, actions);
             if service_account {
                 // Replaces the claims with a token whose only privilege is the removed claim.
+                // The empty `resources` claim keeps it an access token, which every tier
+                // answers in place.
                 request
                     .extensions_mut()
                     .insert(lore_server::auth::jwt::AuthorizationToken {
                         user_id: "service-bot".into(),
                         is_service_account: Some(true),
+                        resources: Some(vec![]),
                         ..Default::default()
                     });
             }
@@ -1797,11 +2430,13 @@ mod push_protected_action {
                 request,
                 tier.authorizer(),
                 immutable_store.clone(),
+                None,
                 mutable_store.clone(),
                 notification_sender.clone(),
                 &hook_dispatcher,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &TestInstrumentProvider,
             )
             .await

@@ -64,7 +64,7 @@ const RESERVED: &[(RangeInclusive<i32>, &str)] = &[
         "the CLI's usage exit, and the shell's misuse-of-a-builtin",
     ),
     (64..=78, "the BSD sysexits.h codes"),
-    (100..=109, "the legacy LoreError categories"),
+    (100..=109, "the error categories older Lore releases report"),
     (
         126..=128,
         "the shell's not-executable, not-found, and bad-exit-argument statuses",
@@ -139,6 +139,7 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
             Group::Connectivity,
             ServiceUnavailable { reason: text() }.ffi_code(),
         ),
+        ("Cancelled", Group::Connectivity, Cancelled.ffi_code()),
         (
             "NothingStaged",
             Group::RepositoryState,
@@ -200,6 +201,21 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
             .ffi_code(),
         ),
         (
+            "LinkPinsDiverge",
+            Group::RepositoryState,
+            LinkPinsDiverge {
+                repository: text(),
+                mounts: text(),
+            }
+            .ffi_code(),
+        ),
+        (
+            "RepositoryRenameIncomplete",
+            Group::RepositoryState,
+            RepositoryRenameIncomplete { repository: text() }.ffi_code(),
+        ),
+        ("WouldBlock", Group::RepositoryState, WouldBlock.ffi_code()),
+        (
             "AlreadyLinked",
             Group::AlreadyExists,
             AlreadyLinked.ffi_code(),
@@ -213,6 +229,11 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
             "RepositoryAlreadyExists",
             Group::AlreadyExists,
             RepositoryAlreadyExists { path: text() }.ffi_code(),
+        ),
+        (
+            "AlreadyExists",
+            Group::AlreadyExists,
+            AlreadyExists.ffi_code(),
         ),
         ("NotFound", Group::NotFound, NotFound.ffi_code()),
         (

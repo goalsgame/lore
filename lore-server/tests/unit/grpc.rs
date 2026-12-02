@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod branch_scope;
 mod environment;
 mod forwarded_lock_service;
 mod forwarded_repository;
@@ -10,6 +11,7 @@ mod lock_service;
 mod notification_service;
 mod push_protected;
 mod repository;
+mod repository_metadata;
 mod revision;
 mod server;
 mod storage;
@@ -33,6 +35,7 @@ use lore_revision::metadata::branch::BranchMetadataError;
 use lore_revision::metadata::repository::RepositoryMetadataError;
 use lore_revision::repository::RepositoryError;
 use lore_revision::state::StateError;
+use lore_revision::state::allow_all_repositories;
 use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::auth::jwt::ResourcePermission;
 use lore_server::authnz::repository_authorizer::Action;
@@ -321,7 +324,8 @@ mod may_administer {
                     "alice",
                     "mallory",
                 )
-                .await,
+                .await
+                .unwrap(),
                 permitted,
                 "{actions:?}"
             );
@@ -343,6 +347,7 @@ mod may_administer {
                 "mallory",
             )
             .await
+            .unwrap()
         );
         assert_eq!(
             *recording.asked.lock().unwrap(),
@@ -364,7 +369,8 @@ mod may_administer {
                     "alice",
                     "alice",
                 )
-                .await,
+                .await
+                .unwrap(),
                 permitted,
                 "{actions:?}"
             );
@@ -388,7 +394,8 @@ mod may_administer {
                     "alice",
                     user,
                 )
-                .await,
+                .await
+                .unwrap(),
                 permitted,
                 "{user}"
             );
@@ -425,8 +432,38 @@ mod may_administer {
                 "mallory",
             )
             .await
+            .unwrap()
         );
         assert_eq!(*recording.enumerated.lock().unwrap(), 0);
+        assert!(recording.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_layers_grants_answer_set_protected() {
+        let (immutable_store, mutable_store, _execution) =
+            crate::store::test_support::test_store_create()
+                .await
+                .expect("Failed to create stores");
+        let recording = Recording::new(false, &[]);
+        let authorizer: Arc<dyn RepositoryAuthorizer> = recording.clone();
+        let mut extensions = extensions_with_token();
+        extensions.insert(
+            lore_server::authnz::repository_authorizer::PartitionGrants {
+                repository_id: RepositoryId::default(),
+                grants: Grants::Actions(["set-protected".to_string()].into()),
+            },
+        );
+        let repository = Arc::new(
+            lore_revision::repository::RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                RepositoryId::default(),
+                allow_all_repositories(),
+            ),
+        );
+        require_branch_protection_administration(&authorizer, &extensions, repository, "mallory")
+            .await
+            .expect("set-protected permits");
         assert!(recording.asked.lock().unwrap().is_empty());
     }
 
@@ -445,16 +482,48 @@ mod may_administer {
                     "alice",
                     "<unknown>",
                 )
-                .await,
+                .await
+                .unwrap(),
                 permitted,
                 "{actions:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_an_error_and_a_denial_is_not() {
+        for (refusal, outcome) in [
+            (Status::permission_denied("denied"), Ok(false)),
+            (
+                Status::resource_exhausted("rate limited"),
+                Err(Code::ResourceExhausted),
+            ),
+        ] {
+            let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(
+                crate::authnz::repository_authorizer::RefusingAuthorizer(refusal),
+            );
+            let result = may_administer_repository(
+                &authorizer,
+                &extensions_with_token(),
+                RepositoryId::default(),
+                "alice",
+                "mallory",
+            )
+            .await
+            .map_err(|status| status.code());
+            assert_eq!(result, outcome);
         }
     }
 }
 
 mod timeout_grpc_tests {
     use std::time::Duration;
+
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_revision::runtime::Cancellation;
+    use lore_revision::runtime::check_cancelled;
+    use lore_server::util::core_hop::with_request_cancellation;
+    use lore_server::util::setup_execution;
 
     use super::*;
 
@@ -474,16 +543,105 @@ mod timeout_grpc_tests {
         assert_eq!(status.message(), "missing");
     }
 
+    /// A handler that runs until its call is cancelled, then fails as cancelled.
+    async fn until_cancelled() -> Result<i32, Status> {
+        let execution = setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async {
+                loop {
+                    if check_cancelled().is_err() {
+                        return Err(Status::cancelled("stopped"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+    }
+
     #[tokio::test]
-    async fn returns_cancelled_when_future_exceeds_timeout() {
+    async fn holds_the_handler_future_once() {
+        let handler = async {
+            let buffer = [0u8; 4096];
+            tokio::task::yield_now().await;
+            Ok::<_, Status>(buffer.len())
+        };
+        let handler_size = size_of_val(&handler);
+        let timed = timeout_grpc(Duration::from_secs(1), handler);
+        assert!(
+            size_of_val(&timed) < 2 * handler_size,
+            "the timeout holds {} bytes for a handler of {handler_size}",
+            size_of_val(&timed)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancels_the_handler_at_the_deadline_and_reports_the_timeout() {
+        let status = timeout_grpc(Duration::from_millis(10), until_cancelled())
+            .await
+            .expect_err("the handler stops once cancelled");
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(status.message(), "Request handler timeout exceeded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_that_finishes_past_the_deadline_keeps_its_result() {
         let fut = async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok::<_, Status>(42)
         };
-        let result = timeout_grpc(Duration::from_millis(10), fut).await;
-        let status = result.unwrap_err();
+        let value = timeout_grpc(Duration::from_millis(10), fut)
+            .await
+            .expect("the handler is not dropped at the deadline");
+        assert_eq!(value, 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_cancelled_after_the_deadline_reports_the_timeout() {
+        let request = Cancellation::new();
+        let cancel_late = request.clone();
+        let handler = async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_late.cancel();
+            Err::<i32, _>(Status::cancelled("client left"))
+        };
+        let status =
+            with_request_cancellation(request, timeout_grpc(Duration::from_millis(10), handler))
+                .await
+                .expect_err("the handler fails as cancelled");
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(status.message(), "Request handler timeout exceeded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_cancelled_before_the_deadline_keeps_its_own_status() {
+        let request = Cancellation::new();
+        let cancel_early = request.clone();
+        let handler = async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancel_early.cancel();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            Err::<i32, _>(Status::cancelled("client left"))
+        };
+        let status =
+            with_request_cancellation(request, timeout_grpc(Duration::from_millis(10), handler))
+                .await
+                .expect_err("the handler fails as cancelled");
         assert_eq!(status.code(), Code::Cancelled);
-        assert!(status.message().contains("timeout"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_the_request_cancels_the_handler_before_the_deadline() {
+        let request = Cancellation::new();
+        let handler = with_request_cancellation(
+            request.clone(),
+            timeout_grpc(Duration::from_secs(3600), until_cancelled()),
+        );
+        request.cancel();
+        let status = handler
+            .await
+            .expect_err("the handler stops once its request is cancelled");
+        assert_eq!(status.code(), Code::Cancelled);
+        assert_eq!(status.message(), "stopped");
     }
 }
 
@@ -649,6 +807,20 @@ mod filter_slow_down_tests {
     }
 }
 
+mod is_code_considered_server_error {
+    use super::*;
+
+    #[test]
+    fn a_server_timeout_is_a_server_error() {
+        assert!(is_code_considered_server_error(&Code::DeadlineExceeded));
+    }
+
+    #[test]
+    fn a_client_cancel_is_not_a_server_error() {
+        assert!(!is_code_considered_server_error(&Code::Cancelled));
+    }
+}
+
 mod map_message_handle_error_to_status {
     use lore_server::protocol::storage::messages::MessageHandleError;
 
@@ -697,4 +869,132 @@ mod hook_error_to_status {
 
         assert_eq!(hook_error_to_status(error).code(), Code::Internal);
     }
+}
+
+mod until_request_cancelled {
+    use std::time::Duration;
+
+    use futures::StreamExt;
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_revision::runtime::Cancellation;
+    use lore_server::grpc::until_request_cancelled;
+    use lore_server::util::core_hop::with_request_cancellation;
+    use lore_server::util::setup_execution;
+
+    #[tokio::test]
+    async fn a_waiting_stream_ends_once_the_request_is_cancelled() {
+        let request = Cancellation::new();
+        let execution = with_request_cancellation(request.clone(), async {
+            setup_execution("test", String::default(), String::default())
+        })
+        .await;
+        let next = LORE_CONTEXT
+            .scope(execution, async {
+                let mut stream =
+                    std::pin::pin!(until_request_cancelled(futures::stream::pending::<u32>()));
+                request.cancel();
+                tokio::time::timeout(Duration::from_secs(5), stream.next()).await
+            })
+            .await
+            .expect("the stream ends without another message");
+        assert_eq!(next, None);
+    }
+
+    #[tokio::test]
+    async fn a_stream_already_waiting_ends_once_the_request_is_cancelled() {
+        let request = Cancellation::new();
+        let execution = with_request_cancellation(request.clone(), async {
+            setup_execution("test", String::default(), String::default())
+        })
+        .await;
+        let next = LORE_CONTEXT
+            .scope(execution, async {
+                let mut stream =
+                    std::pin::pin!(until_request_cancelled(futures::stream::pending::<u32>()));
+                assert!(futures::poll!(stream.next()).is_pending());
+                request.cancel();
+                tokio::time::timeout(Duration::from_secs(5), stream.next()).await
+            })
+            .await
+            .expect("the cancellation wakes the waiting stream");
+        assert_eq!(next, None);
+    }
+
+    #[tokio::test]
+    async fn every_message_passes_while_the_request_is_live() {
+        let request = Cancellation::new();
+        let execution = with_request_cancellation(request, async {
+            setup_execution("test", String::default(), String::default())
+        })
+        .await;
+        let items = LORE_CONTEXT
+            .scope(execution, async {
+                until_request_cancelled(futures::stream::iter([1, 2, 3]))
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+        assert_eq!(items, [1, 2, 3]);
+    }
+}
+
+mod run_detached {
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_revision::runtime::Cancellation;
+    use lore_revision::runtime::check_cancelled;
+    use lore_server::util::core_hop::with_request_cancellation;
+    use lore_server::util::setup_execution;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_task_is_not_cancelled_with_its_request() {
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let request = with_request_cancellation(cancellation, async {
+            setup_execution("test", String::default(), String::default())
+        })
+        .await;
+
+        let checked = LORE_CONTEXT
+            .scope(request, async {
+                run_detached("test", async { check_cancelled() }).await
+            })
+            .await
+            .expect("the task runs to its end");
+        checked.expect("the task does not see its request's cancellation");
+    }
+}
+
+/// The creator is read from its own key of the stored metadata, whichever other keys the metadata
+/// lacks.
+#[tokio::test]
+async fn repository_creator_reads_the_creator_key_alone() {
+    let (immutable_store, mutable_store, execution) =
+        crate::store::test_support::test_store_create()
+            .await
+            .expect("Failed to create stores");
+    lore_base::runtime::LORE_CONTEXT
+        .scope(execution, async {
+            let repository = Arc::new(
+                lore_revision::repository::RepositoryContext::new_server_context(
+                    immutable_store,
+                    mutable_store,
+                    rand::random::<RepositoryId>(),
+                    allow_all_repositories(),
+                ),
+            );
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata
+                .set_string(lore_revision::repository::CREATOR, "alice")
+                .expect("the creator sets");
+            crate::store::test_support::store_repository_metadata(&repository, &metadata).await;
+            assert_eq!(
+                repository_creator(repository)
+                    .await
+                    .expect("the creator reads"),
+                "alice"
+            );
+        })
+        .await;
 }

@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use lore_base::lore_debug;
+use lore_base::lore_warn;
 use lore_base::types::BranchId;
 use lore_base::types::BranchPoint;
 use lore_base::types::Hash;
 use lore_base::types::RepositoryId;
+use lore_base::types::ScopeId;
 use lore_proto::lore::model::v1 as model_v1;
 use lore_proto::lore::revision::v1 as revision_v1;
 use lore_proto::lore::revision::v1::revision_service_client::RevisionServiceClient;
@@ -21,7 +23,10 @@ use super::REVISION_LIST_STRATEGY_HEADER;
 use super::RequestScopedCounter;
 use super::grpc_retry;
 use super::handle_error;
+use super::handle_error_as;
+use crate::error::BranchPushError;
 use crate::error::ProtocolError;
+use crate::error::branch_push_error;
 use crate::types::BranchListResponse;
 use crate::types::BranchPushResponse;
 use crate::types::BranchQueryResponse;
@@ -51,7 +56,9 @@ impl RevisionService {
     }
 
     /// Creates the branch `branch` at the remote with the given name, category, creator and stack,
-    /// and returns the remote's record of it.
+    /// in `scope` where it names one, and returns the remote's record of it. Without `scope` the
+    /// request names none, and the remote has the branch inherit its scope.
+    #[allow(clippy::too_many_arguments)]
     pub async fn branch_create(
         &self,
         branch: BranchId,
@@ -59,6 +66,7 @@ impl RevisionService {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         lore_debug!("Creating remote branch {name} ({branch}) with stack {stack:?}");
         let _ = RequestScopedCounter::new(self.request_inflight.clone());
@@ -71,6 +79,7 @@ impl RevisionService {
                 creator: Some(creator.to_string()),
                 category: category.to_string(),
                 stack: stack.iter().map(model_v1::BranchPoint::from).collect(),
+                scope: scope.map(Into::into),
             };
 
             let mut client = self.client.clone();
@@ -156,17 +165,18 @@ impl RevisionService {
 
             let mut client = self.client.clone();
 
-            match client.branch_list(request).await {
+            let status = match client.branch_list(request).await {
                 Ok(response) => match collect_branch_list(response.into_inner(), limit).await {
                     Ok(response) => break response,
-                    Err(status) => {
-                        handle_error(&mut retry, status).await?;
-                    }
+                    Err(status) => status,
                 },
-                Err(status) => {
-                    handle_error(&mut retry, status).await?;
-                }
+                Err(status) => status,
+            };
+            // Not in `handle_error`: a command that sends many calls at once would warn for each.
+            if let Some(reason) = first_throttle_reason(&retry, &status) {
+                lore_warn!("Remote is throttling the branch listing: {reason}");
             }
+            handle_error(&mut retry, status).await?;
         };
 
         Ok(list)
@@ -236,7 +246,7 @@ impl RevisionService {
         revision: Hash,
         force: bool,
         fast_forward_merge: bool,
-    ) -> Result<BranchPushResponse, ProtocolError> {
+    ) -> Result<BranchPushResponse, BranchPushError> {
         lore_debug!("Pushing branch: {} at {}", branch, revision);
         let _ = RequestScopedCounter::new(self.request_inflight.clone());
 
@@ -254,7 +264,7 @@ impl RevisionService {
                 Ok(response) => {
                     break response.into_inner();
                 }
-                Err(status) => handle_error(&mut retry, status).await?,
+                Err(status) => handle_error_as(&mut retry, status, branch_push_error).await?,
             }
         };
 
@@ -322,8 +332,8 @@ impl RevisionService {
                     state: item.state,
                 })
                 .collect(),
-            next_revision: signature_backward.map(Into::into).unwrap_or_default(),
-            previous_revision: signature_forward.map(Into::into).unwrap_or_default(),
+            next_revision: signature_backward.map_or_default(Into::into),
+            previous_revision: signature_forward.map_or_default(Into::into),
         })
     }
 
@@ -390,7 +400,9 @@ impl RevisionService {
     }
 }
 
-/// The branch record a response carries, taking its strings as they arrived.
+/// The branch record a response carries, taking its strings as they arrived. The scope is read as
+/// a branch name mapping's value is: its first 16 bytes, and `None` where it is shorter or they
+/// are zero.
 #[lore_macro::test_pub]
 fn branch_record_from_v1(branch: model_v1::Branch) -> BranchRecord {
     BranchRecord {
@@ -403,7 +415,24 @@ fn branch_record_from_v1(branch: model_v1::Branch) -> BranchRecord {
         metadata: branch.metadata.into(),
         deleted: branch.deleted,
         stack: branch.stack.into_iter().map(BranchPoint::from).collect(),
+        scope: branch
+            .scope
+            .map(|scope| ScopeId::from(&scope[..]))
+            .filter(|scope| !scope.is_zero()),
     }
+}
+
+/// The remote's reason for the first `RESOURCE_EXHAUSTED` answer of a call. `None` for a later
+/// answer of the same call, which would repeat the reason, and where the remote gave none.
+#[lore_macro::test_pub]
+fn first_throttle_reason<'a>(
+    retry: &crate::util::Retry,
+    status: &'a tonic::Status,
+) -> Option<&'a str> {
+    (status.code() == tonic::Code::ResourceExhausted
+        && retry.counter() == 0
+        && !status.message().is_empty())
+    .then(|| status.message())
 }
 
 #[lore_macro::test_pub]

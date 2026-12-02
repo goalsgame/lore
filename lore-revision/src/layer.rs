@@ -14,14 +14,13 @@ use crate::branch;
 use crate::change;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
+use crate::link;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -32,9 +31,9 @@ use crate::lore_warn;
 use crate::metadata;
 use crate::node::INVALID_NODE;
 use crate::node::NodeID;
-use crate::node::NodeLink;
 use crate::node::ROOT_NODE;
 use crate::repository;
+use crate::repository::MountKind;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::clone;
@@ -43,6 +42,7 @@ use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
 use crate::revision::sync::SyncRealizeStats;
 use crate::state;
+use crate::state::FoundNode;
 use crate::state::NodeMapping;
 use crate::state::RecordedModifiedTimes;
 use crate::state::State;
@@ -50,6 +50,8 @@ use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum LayerError {
+    Cancelled,
+    LinkPinsDiverge,
     AlreadyLinked,
     LayerNotFound,
     LocalModifications,
@@ -96,19 +98,9 @@ pub enum LayerError {
     MissingIdentity,
 }
 
-impl EventError for LayerError {
-    fn translated(&self) -> LoreError {
-        LoreError::Internal
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Data for the event emitted when a layer is added.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLayerAddEventData {
     /// Path in the outer repository where the layer is placed.
@@ -125,7 +117,7 @@ pub struct LoreLayerAddEventData {
 
 /// Data for the event describing a single configured layer.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLayerEntryEventData {
     /// Path in the outer repository where the layer is placed.
@@ -142,7 +134,7 @@ pub struct LoreLayerEntryEventData {
 
 /// Data for the event describing a layer that has staged changes.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLayerStagedEntryEventData {
     /// Path in the outer repository where the layer is placed.
@@ -155,7 +147,7 @@ pub struct LoreLayerStagedEntryEventData {
 
 /// Data for the event emitted when a layer is removed.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreLayerRemoveEventData {
     /// Path in the outer repository where the layer was placed.
@@ -252,23 +244,16 @@ pub(crate) async fn drawn_subtree_state(
         return state::node_change_state(repository, state, ROOT_NODE, mount_path.clone()).await;
     }
 
-    let node_link = state
-        .find_node_link(repository.clone(), source_path.as_str())
+    let Some(found) = state
+        .locate_node(repository.clone(), source_path.as_str())
         .await
         .ok()
-        .filter(NodeLink::is_valid);
-    let Some(node_link) = node_link else {
+        .filter(FoundNode::is_valid)
+    else {
         return state::node_change_state(repository, state, INVALID_NODE, mount_path.clone()).await;
     };
-
-    match node_link.resolve(repository.clone(), state.clone()).await {
-        Ok((repository, state)) => {
-            state::node_change_state(&repository, &state, node_link.node, mount_path.clone()).await
-        }
-        Err(_) => {
-            state::node_change_state(repository, state, INVALID_NODE, mount_path.clone()).await
-        }
-    }
+    let (node, (repository, state)) = found.held((repository.clone(), state.clone())).into_parts();
+    state::node_change_state(&repository, &state, node, mount_path.clone()).await
 }
 
 impl Layer {
@@ -292,7 +277,7 @@ impl Layer {
             .forward::<LayerError>("Failed deserializing state")?;
 
         let state_staged = match self.staged_revision() {
-            Some(staged) => State::deserialize(repository.clone(), staged)
+            Some(staged) => State::deserialize_staged(repository.clone(), staged, self.current)
                 .await
                 .forward::<LayerError>("Failed deserializing state")?,
             None => state_current.clone(),
@@ -314,11 +299,36 @@ pub async fn add(
     source_path: RelativePath,
     metadata: Option<&str>,
 ) -> Result<(), LayerError> {
-    let (_state_current, state_staged, current_branch) =
+    let (state_current, state_staged, current_branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
             .forward::<LayerError>("Failed deserializing state")?;
-    let state_staged = state_staged.unwrap_or_else(|| _state_current.clone());
+    let state_staged = state_staged.unwrap_or_else(|| state_current.clone());
+
+    if let Some(link_path) = link::overlapping_link_mount(
+        &state_current,
+        &state_staged,
+        repository.clone(),
+        &mount_path,
+    )
+    .await
+    .forward::<LayerError>("listing link mounts")?
+    {
+        return Err(MountKind::Layer
+            .overlap(mount_path.as_str(), link_path.as_str())
+            .into());
+    }
+
+    let config_path = layer_config_path(&repository)?;
+    let mut config = load_config(&config_path).await?;
+
+    for layer in config.layers.iter() {
+        if layer.repository == source_repository
+            && layer.target_path.as_str() == mount_path.as_str()
+        {
+            return Err(AlreadyLinked.into());
+        }
+    }
 
     lore_debug!("Resolve repository layer source {source_repository} path {source_path}");
     let layer_repository = repository.to_layer_context(source_repository).await;
@@ -391,6 +401,7 @@ pub async fn add(
                     branch_category,
                     user_id.as_str(),
                     &branch_stack,
+                    None,
                 )
                 .await
                 .forward::<LayerError>("Failed to create branch in layer repository")?
@@ -420,26 +431,26 @@ pub async fn add(
         .forward::<LayerError>("Failed deserializing state")?;
 
     lore_debug!("Find layer revision source node for {source_path}");
-    let layer_node_link = layer_state
-        .find_node_link(layer_repository.clone(), source_path.as_str())
+    let layer_found = layer_state
+        .locate_node(layer_repository.clone(), source_path.as_str())
         .await
         .forward_with::<LayerError, _>(|| format!("Invalid path {source_path}"))?;
 
-    lore_debug!("Layer revision source node is {layer_node_link:?}");
-    if !layer_node_link.is_valid_or_root() {
+    lore_debug!("Layer revision source node is {:?}", layer_found.identity());
+    if !layer_found.is_valid_or_root() {
         return Err(LayerError::internal(format!("Invalid path {source_path}")));
     }
 
     // Target node must be in the given layer repository, not in a linked repository
-    if layer_node_link.repository != layer_repository.id {
+    let Some(layer_node_id) = layer_found.own_node() else {
         return Err(LayerError::internal(
             "Layer path is in a linked repository itself, create the layer using the target repository directly",
         ));
-    }
+    };
 
     // Target node must be a directory
     let layer_node = layer_state
-        .node(layer_repository.clone(), layer_node_link.node)
+        .node(layer_repository.clone(), layer_node_id)
         .await
         .forward::<LayerError>("Failed deserializing state")?;
 
@@ -447,17 +458,6 @@ pub async fn add(
         return Err(LayerError::internal(
             "Layer target path must be a directory in the layer repository",
         ));
-    }
-
-    let config_path = layer_config_path(&repository)?;
-    let mut config = load_config(&config_path).await?;
-
-    for layer in config.layers.iter() {
-        if layer.repository == layer_repository.id
-            && layer.target_path.as_str() == mount_path.as_str()
-        {
-            return Err(AlreadyLinked.into());
-        }
     }
 
     config.layers.push(Layer {
@@ -491,8 +491,9 @@ pub async fn add(
 
     let mount_states = layer_repository.filter.mount_states(&mount_path);
     // The mount directory and the files cloned under it are in the same filesystem, so one
-    // operation covers both.
-    with_operation(layer_repository.file_system(), async |operation| {
+    // operation covers both, and the layer is saved before it finalizes: an SWFS instance serves
+    // layers from the configuration it finds then (ADR-00042).
+    with_operation::<_, LayerError, _>(layer_repository.file_system(), async |operation| {
         operation
             .create_dir_all(&mount_path)
             .await
@@ -501,27 +502,32 @@ pub async fn add(
         let clone_ctx = CloneContext {
             repository: layer_repository.clone(),
             state: layer_state,
-            operation,
+            operation: operation.clone(),
             options: Arc::new(clone::CloneOptions {
                 ignore_existing: false,
                 ..Default::default()
             }),
             stats: Arc::default(),
-            modified_times: Arc::new(crate::state::RecordedModifiedTimes::default()),
+            modified_times: operation.modified_times(),
         };
         clone::clone_node(
             clone_ctx,
             layer_storage,
             mount_path,
-            layer_node_link.node,
+            layer_node_id,
             mount_states,
         )
         .await
-        .forward::<LayerError>("Failed cloning target layer")
+        .forward::<LayerError>("Failed cloning target layer")?;
+
+        save_config(token, &config_path, &config).await?;
+        operation
+            .modified_times()
+            .store(layer_repository.clone())
+            .await;
+        Ok(())
     })
     .await?;
-
-    save_config(token, &config_path, &config).await?;
 
     Ok(())
 }
@@ -628,31 +634,31 @@ pub async fn remove(
         .forward_with::<LayerError, _>(|| {
             format!("Invalid layer source path {}", layer.source_path)
         })?;
-    let source_node_link = layer_state
-        .find_node_link(layer_repository.clone(), source_path.as_str())
+    let source_node = layer_state
+        .locate_node(layer_repository.clone(), source_path.as_str())
         .await
+        .and_then(FoundNode::into_own_node)
         .forward::<LayerError>("Failed to locate layer source node")?;
 
-    let staged_file_count = state::count_staged_files(
-        layer_repository.clone(),
-        layer_state.clone(),
-        source_node_link.node,
-    )
-    .await
-    .count;
+    let staged_file_count =
+        state::count_staged_files(layer_repository.clone(), layer_state.clone(), source_node)
+            .await
+            .count;
 
     let mut tracked_files: Vec<RelativePath> = Vec::new();
     let mut tracked_directories: Vec<RelativePath> = Vec::new();
     let mut modified: Vec<String> = Vec::new();
 
     let force = execution_context().globals().force();
-    // The walk reads the same files the removal then deletes, so one operation covers both.
+    // The walk reads the same files the removal then deletes, so one operation covers both, and
+    // the layer is taken out of the configuration before it finalizes: an SWFS instance serves
+    // layers from the configuration it finds then (ADR-00042).
     with_operation(repository.file_system(), async |operation| {
         walk_layer_subtree(
             &operation,
             layer_repository.clone(),
             layer_state.clone(),
-            source_node_link.node,
+            source_node,
             mount_path.clone(),
             &mut tracked_files,
             &mut tracked_directories,
@@ -687,16 +693,15 @@ pub async fn remove(
             purge,
         )
         .await;
-        Ok::<(), LayerError>(())
+
+        config.layers.remove(layer_index);
+        save_config(token, &config_path, &config).await
     })
     .await?;
 
     let modified_count = modified.len() as u64;
     let file_count = tracked_files.len() as u64;
     let directory_count = tracked_directories.len() as u64;
-
-    config.layers.remove(layer_index);
-    save_config(token, &config_path, &config).await?;
 
     event::LoreEvent::LayerRemove(LoreLayerRemoveEventData {
         target_path: LoreString::from(&mount_path),
@@ -824,8 +829,9 @@ pub(crate) async fn mounts(layers: &[(Layer, LayerState)]) -> Arc<Vec<state::Lay
     for (layer, layer_state) in layers {
         let Ok(source) = layer_state
             .state_staged
-            .find_node_link(layer_state.repository.clone(), &layer.source_path)
+            .locate_node(layer_state.repository.clone(), &layer.source_path)
             .await
+            .and_then(FoundNode::into_own_node)
         else {
             lore_debug!(
                 "Skipping layer mount {} — source path {} not found in layer state",
@@ -838,7 +844,7 @@ pub(crate) async fn mounts(layers: &[(Layer, LayerState)]) -> Arc<Vec<state::Lay
             mount_path: layer.target_path.clone(),
             repository: layer_state.repository.clone(),
             state: layer_state.state_staged.clone(),
-            source_node: source.node,
+            source_node: source,
         });
     }
     Arc::new(mounts)
@@ -892,17 +898,15 @@ pub(crate) async fn list_staged(
             .forward::<LayerError>("Failed to deserialize layer staged state")?;
 
         // Walk from the layer's source_path node and count nodes flagged staged.
-        let source_node_link = staged_state
-            .find_node_link(layer_repository.clone(), &layer.source_path)
+        let source_node = staged_state
+            .locate_node(layer_repository.clone(), &layer.source_path)
             .await
+            .and_then(FoundNode::into_own_node)
             .forward::<LayerError>("Failed to locate layer source node")?;
-        let staged_file_count = state::count_staged_files(
-            layer_repository.clone(),
-            staged_state,
-            source_node_link.node,
-        )
-        .await
-        .count;
+        let staged_file_count =
+            state::count_staged_files(layer_repository.clone(), staged_state, source_node)
+                .await
+                .count;
 
         if staged_file_count == 0 {
             continue;
@@ -967,7 +971,8 @@ pub async fn sync(
 }
 
 /// Realizes the layer's target state over its mount, within `operation`, and removes the
-/// directories below the mount that the view excludes and the realize left empty.
+/// directories below the mount that the realize left empty and the view does not place on disk,
+/// the view a `lore sync --view` carries the tree to where `options` names one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_in_operation(
     operation: Arc<InstanceOperationImpl>,
@@ -1002,9 +1007,20 @@ pub(crate) async fn sync_in_operation(
             state_current.revision_number(),
             state_target.revision_number()
         );
-        state::diff_collect_subtree(current, target, mount_path.clone(), options.filter_mode)
-            .await
-            .forward::<LayerError>("Failed to calculate state diff when synchronizing")?
+        let flags = if repository_target.filter.view.is_empty() {
+            state::DiffFlags::empty()
+        } else {
+            state::DiffFlags::PlacesDirectories
+        };
+        state::diff_collect_subtree(
+            current,
+            target,
+            mount_path.clone(),
+            flags,
+            options.filter_mode,
+        )
+        .await
+        .forward::<LayerError>("Failed to calculate state diff when synchronizing")?
     } else {
         // Reverse the changes since diff filesystem returns changes from state to filesystem,
         // while we want to do filesystem to state
@@ -1044,47 +1060,60 @@ pub(crate) async fn sync_in_operation(
     let options = Arc::new(options);
     let changes = Arc::new(changes);
     let force = execution_context().globals().force();
-    let changes = if !changes.is_empty() && !force && !options.reset {
-        lore_info!(
-            "Verifying {} layer changes with local file system",
-            changes.len()
-        );
-        sync::sync_verify_filesystem(
-            repository_target.clone(),
-            Arc::new(sync::SyncVerifyArgs {
-                // Moved in, so verification filters it in place.
+    let crate::fs::realize::VerifiedChanges { changes, kept } =
+        if !changes.is_empty() && !force && !options.reset {
+            lore_info!(
+                "Verifying {} layer changes with local file system",
+                changes.len()
+            );
+            sync::sync_verify_filesystem(
+                repository_target.clone(),
+                Arc::new(sync::SyncVerifyArgs {
+                    // Moved in, so verification filters it in place.
+                    changes,
+                    repository_current,
+                    operation: operation.clone(),
+                    current: current_tree,
+                    options: options.clone(),
+                    carries_modes: true,
+                }),
+            )
+            .await
+            .forward::<LayerError>("Failed to verify file system during layer sync")?
+        } else {
+            crate::fs::realize::VerifiedChanges {
                 changes,
-                repository_current,
-                operation: operation.clone(),
-                current: current_tree,
-                options: options.clone(),
-                carries_modes: true,
-            }),
-        )
-        .await
-        .forward::<LayerError>("Failed to verify file system during layer sync")?
-    } else {
-        changes
-    };
+                kept: Vec::new(),
+            }
+        };
 
     let dry_run = execution_context().globals().dry_run();
     crate::fs::realize::realize_changes(
         repository_target.clone(),
         operation.clone(),
         changes.clone(),
+        &kept,
+        None, /* No subtrees */
         None,
         dry_run,
-        false, /* Not a merge */
+        None, /* Not a merge */
+        Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        options.reset,
         stats.clone(),
     )
     .await
     .forward::<LayerError>("Failed to sync layer files")?;
     if !dry_run {
-        crate::fs::realize::remove_emptied_excluded_directories(
+        crate::fs::realize::remove_emptied_directories(
             &operation,
             &repository_target,
             &changes,
             &mount_path,
+            if options.view.is_some() || options.reset {
+                &crate::fs::realize::EmptiedDirectories::Target
+            } else {
+                &crate::fs::realize::EmptiedDirectories::Unplaced
+            },
             &stats,
         )
         .await;
@@ -1303,7 +1332,7 @@ pub async fn find_revision_match(
 /// where it holds none. Read again after a batch load rather than held across it, which would
 /// grow the search's future by the hash.
 fn last_hash(revisions: &[(Hash, Option<Vec<u8>>)]) -> Hash {
-    revisions.last().map(|tuple| tuple.0).unwrap_or_default()
+    revisions.last().map_or_default(|tuple| tuple.0)
 }
 
 /// The error [`find_revision_match`] fails with where no revision matches: its search reached the

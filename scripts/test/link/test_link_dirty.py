@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
+import os
+
 import pytest
 from error_types import NotSupportedError
 from link_helpers import (
@@ -7,12 +9,15 @@ from link_helpers import (
     DEFAULT_PARENT_FILE,
     MAX_LINK_DEPTH,
     build_link_chain,
+    build_nested_link_repos_at,
     committed_link_pin,
     link_pin,
     make_parent_with_link,
     make_repo,
+    push_revision,
+    update_link,
 )
-from test_utils import status_by_path
+from test_utils import read_text, status_by_path
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -171,20 +176,53 @@ def test_link_dirty_markers_survive_a_commit_and_a_branch_switch(new_lore_repo):
 
 
 @pytest.mark.smoke
+@pytest.mark.parametrize("nested", [False, True])
+def test_link_commit_of_a_directory_replacing_a_file_marked_deleted(new_lore_repo, nested):
+    """A file in a link, or in a link inside a link, replaced by a directory, marked dirty and the
+    directory staged, commits as the directory alone, after which status is clean: the linked
+    repository's revision holds one node at the name, which an instance of that repository syncs
+    as a directory."""
+    if nested:
+        parent_repo, _, linked_repo, _, mount = build_nested_link_repos_at(
+            new_lore_repo, "vendor/b", "inner/c"
+        )
+        name = "c-data/inner.txt"
+    else:
+        parent_repo, linked_repo = make_parent_with_link(
+            new_lore_repo, link_files={"replaced.txt": "file\n"}
+        )
+        mount, name = DEFAULT_LINK_MOUNT, "replaced.txt"
+    replaced = f"{mount}/{name}"
+
+    parent_repo.remove_file(replaced)
+    parent_repo.make_dirs(replaced)
+    parent_repo.write_files({f"{replaced}/x.txt": b"below\n"})
+    parent_repo.dirty(replaced)
+    parent_repo.stage(replaced)
+    parent_repo.commit("Replaced by a directory", non_interactive=True)
+    parent_repo.push()
+    status = status_by_path(parent_repo)
+    assert status == {}, f"status is clean after the commit, got {status}"
+
+    linked_repo.sync()
+    assert os.path.isdir(os.path.join(linked_repo.path, name))
+    with open(os.path.join(linked_repo.path, name, "x.txt"), "rb") as held:
+        assert held.read() == b"below\n"
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize("staged_link_change", ["add", "pin update"])
 def test_link_commit_of_a_staged_link_pins_its_staged_revision_past_dirty_markers(
     new_lore_repo, staged_link_change
 ):
-    parent_repo = make_repo(new_lore_repo, {DEFAULT_PARENT_FILE: "baseline\n"})
-    link_repo = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    parent_repo, link_repo = make_parent_with_link(
+        new_lore_repo, link_files={"a.txt": "a\n"}, commit=False
+    )
     linked_file = f"{DEFAULT_LINK_MOUNT}/a.txt"
-    parent_repo.link_add(DEFAULT_LINK_MOUNT, link_repo.get_id(), "/")
     if staged_link_change == "pin update":
         parent_repo.commit("Add link")
-        link_repo.write_commit_push("v2", {"b.txt": "b\n"})
-        parent_repo.link_update(
-            DEFAULT_LINK_MOUNT, pin=link_repo.branch_info().local_latest
-        )
+        pin = push_revision(link_repo, "v2", {"b.txt": "b\n"})
+        parent_repo.link_update(DEFAULT_LINK_MOUNT, pin=pin)
     staged_pin = link_repo.branch_info().local_latest
 
     parent_repo.write_files({linked_file: "edited through the mount\n"})
@@ -228,6 +266,34 @@ def test_link_check_dirty_persists_verified_markers_inside_a_link(new_lore_repo)
 
 
 @pytest.mark.smoke
+def test_link_dirty_check_dirty_clears_matching_markers_and_then_restores_the_pin(
+    new_lore_repo,
+):
+    """`dirty --check-dirty` of a linked file matching its modified-time record clears its
+    mark: the link stays pinned apart while another marker remains, and with the last marker
+    gone, the committed pin is restored."""
+    parent_repo, link_repo = make_parent_with_link(
+        new_lore_repo, link_files={"a.txt": "a\n", "b.txt": "b\n"}
+    )
+    committed_pin = link_pin(parent_repo, link_repo.get_id())
+    first, second = f"{DEFAULT_LINK_MOUNT}/a.txt", f"{DEFAULT_LINK_MOUNT}/b.txt"
+    parent_repo.dirty([first, second])
+    assert status_by_path(parent_repo).keys() == {first, second}
+
+    parent_repo.check_dirty(first)
+    assert link_pin(parent_repo, link_repo.get_id()) != committed_pin, (
+        "Expected the link pinned apart while a marker remains"
+    )
+    assert status_by_path(parent_repo).keys() == {second}
+
+    parent_repo.check_dirty(second)
+    assert link_pin(parent_repo, link_repo.get_id()) == committed_pin, (
+        "Expected the link pin restored to the committed revision once no marker remains"
+    )
+    assert status_by_path(parent_repo) == {}
+
+
+@pytest.mark.smoke
 def test_link_switch_drops_the_dirty_marker_of_a_linked_file_it_restores(
     new_lore_repo,
 ):
@@ -238,12 +304,8 @@ def test_link_switch_drops_the_dirty_marker_of_a_linked_file_it_restores(
     )
     linked_file = f"{DEFAULT_LINK_MOUNT}/a.txt"
     parent_repo.branch_create("feature")
-    link_repo.write_commit_push("v2", {"a.txt": "a2\n"})
-    parent_repo.link_update(
-        DEFAULT_LINK_MOUNT, pin=link_repo.branch_info().local_latest
-    )
-    parent_repo.commit("Pin v2")
-    parent_repo.push()
+    pin = push_revision(link_repo, "v2", {"a.txt": "a2\n"})
+    update_link(parent_repo, DEFAULT_LINK_MOUNT, pin=pin)
     parent_repo.branch_switch("main")
 
     parent_repo.remove_file(linked_file)
@@ -254,11 +316,14 @@ def test_link_switch_drops_the_dirty_marker_of_a_linked_file_it_restores(
 
     parent_repo.branch_switch("feature")
 
-    with parent_repo.open_file(linked_file, "r") as input_file:
-        assert input_file.read() == "a2\n", "the switch must restore the linked file"
+    assert read_text(parent_repo, linked_file) == "a2\n", (
+        "the switch must restore the linked file"
+    )
     assert status_by_path(parent_repo) == {}, (
         "the restored linked file must stay unmarked"
     )
+
+
 @pytest.mark.parametrize("source_path", ["/", "/mounted"])
 def test_link_status_scan_of_the_mount_itself_compares_against_the_link(
     new_lore_repo, source_path

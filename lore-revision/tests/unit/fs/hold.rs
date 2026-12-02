@@ -16,14 +16,13 @@ use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::HoldOptions;
 use lore_revision::fs::hold;
-use lore_revision::fs::hold::HoldHost;
+use lore_revision::fs::hold::LocalContent;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeExtFlags;
 use lore_revision::node::NodeFlags;
-use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::RepositoryContext;
@@ -192,25 +191,7 @@ async fn add_locally(repository: &Arc<RepositoryContext>, held: &State, name: &s
 #[derive(Default)]
 struct Contents(BTreeMap<String, Address>);
 
-impl HoldHost for Contents {
-    fn remove_tree(&self, path: &RelativePath) {
-        unreachable!("a check removes no tree, here {path}");
-    }
-
-    fn remove_file(&self, path: &RelativePath) {
-        unreachable!("a check removes no file, here {path}");
-    }
-
-    async fn overwrite_local(
-        &self,
-        path: &RelativePath,
-        _node: NodeID,
-        _place: (NodeID, u64),
-        _wanted: &Node,
-    ) -> Result<bool, FsError> {
-        unreachable!("a check overwrites no file, here {path}");
-    }
-
+impl LocalContent for Contents {
     async fn holds_content(
         &self,
         path: &RelativePath,
@@ -275,6 +256,7 @@ async fn a_held_state_at_the_target_takes_no_changes() {
             (&repository, &held),
             (&repository, &r.second),
             &BTreeMap::new(),
+            None,
         )
         .await
         .expect("the changes")
@@ -297,6 +279,7 @@ async fn the_changes_are_the_diff_from_the_held_revision() {
             (&repository, &held),
             (&repository, &r.second),
             &BTreeMap::new(),
+            None,
         )
         .await
         .expect("the changes")
@@ -316,10 +299,15 @@ async fn an_unsettled_path_is_re_placed() {
         let held = r.held(&r.second).await;
         for (adds_back, action) in [(false, FileAction::Keep), (true, FileAction::Add)] {
             let unsettled = BTreeMap::from([("a.txt".to_string(), adds_back)]);
-            let changes = hold::changes((&repository, &held), (&repository, &r.second), &unsettled)
-                .await
-                .expect("the changes")
-                .0;
+            let changes = hold::changes(
+                (&repository, &held),
+                (&repository, &r.second),
+                &unsettled,
+                None,
+            )
+            .await
+            .expect("the changes")
+            .0;
             assert_eq!(paths_of(&changes), vec![(action, "a.txt".to_string())]);
         }
     })
@@ -402,6 +390,7 @@ async fn a_move_out_of_the_view_stays_in_view() {
             (&repository, &held),
             (&repository, &moved),
             &BTreeMap::new(),
+            None,
         )
         .await
         .expect("the changes")
@@ -418,7 +407,8 @@ async fn a_move_out_of_the_view_stays_in_view() {
     .await;
 }
 
-/// A local edit the target changes refuses the hold unless it keeps or overwrites local changes.
+/// A local edit the target changes refuses the hold unless it keeps, overwrites or resets local
+/// changes.
 #[tokio::test]
 async fn a_local_edit_the_target_changes_refuses_the_hold() {
     with_revisions(async |r: Revisions| {
@@ -440,10 +430,14 @@ async fn a_local_edit_the_target_changes_refuses_the_hold() {
                 overwrite_local: true,
                 ..Default::default()
             },
+            HoldOptions {
+                reset_local: true,
+                ..Default::default()
+            },
         ] {
             check(&repository, &held, &changes, options)
                 .await
-                .expect("kept or overwritten");
+                .expect("kept, overwritten or reset");
         }
     })
     .await;
@@ -821,6 +815,7 @@ async fn a_local_edit_in_a_directory_the_target_moves_refuses_the_hold() {
             (&repository, &held),
             (&repository, &fourth),
             &BTreeMap::new(),
+            None,
         )
         .await
         .expect("the changes")

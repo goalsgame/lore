@@ -88,6 +88,7 @@ use lore_base::types::Partition;
 use lore_storage::ImmutableStore;
 use lore_storage::KeyValueStream;
 use lore_storage::MutableStore as MutableStoreTrait;
+use lore_storage::ReadConsistency;
 use lore_storage::StoreError;
 use lore_telemetry::InstrumentProvider;
 use lore_telemetry::LabelArray;
@@ -473,6 +474,10 @@ impl FirestoreMutableStore {
 
 #[async_trait]
 impl MutableStoreTrait for FirestoreMutableStore {
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        Self::typed_key(key, key_type)
+    }
+
     #[lore_macro::lore_instrument]
     #[tracing::instrument(name = "FirestoreMutableStore::load" skip(self))]
     async fn load(
@@ -536,6 +541,8 @@ impl MutableStoreTrait for FirestoreMutableStore {
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        // Firestore queries are strongly consistent, so every read is a strong one.
+        _consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         Ok(self.list_typed(partition, key_type))
     }

@@ -23,6 +23,13 @@ impl EnvironmentConfig {
         self.config.as_ref().and_then(|c| c.max_query_batch)
     }
 
+    /// The most resources the server takes in one lock, unlock or status request.
+    ///
+    /// `None` when the server advertises no limit.
+    pub fn max_lock_batch(&self) -> Option<usize> {
+        self.config.as_ref().and_then(|c| c.max_lock_batch)
+    }
+
     /// The compression mode the server states it prefers, as the number it sent. The codec that
     /// number names is `lore_storage::CompressionMode`, which this crate does not depend on.
     pub fn compression_mode(&self) -> Option<u32> {
@@ -144,6 +151,7 @@ impl ServerCompressionMode {
 pub struct EnvironmentServerConfig {
     pub max_query_batch: Option<usize>,
     pub compression_mode: Option<ServerCompressionMode>,
+    pub max_lock_batch: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +190,9 @@ pub struct BranchRecord {
     pub deleted: bool,
     /// Branch points the branch is built on, from its parent's to the root's.
     pub stack: Vec<BranchPoint>,
+    /// Scope the branch's metadata records. `None` where it records none, and from a server that
+    /// doesn't send it.
+    pub scope: Option<ScopeId>,
 }
 
 /// The answer to a branch query: the branch's record.
@@ -258,6 +269,14 @@ pub struct MetadataSetResult {
     pub current_hash: Hash,
 }
 
+/// The scope a scope lookup names: by its ID, which answers an archived scope too, or by its name,
+/// which answers a live scope only.
+#[derive(Debug, Clone, Copy)]
+pub enum ScopeQuery<'a> {
+    Id(ScopeId),
+    Name(&'a str),
+}
+
 // ---------------------------------------------------------------------------
 // Authentication types
 // ---------------------------------------------------------------------------
@@ -309,6 +328,9 @@ pub struct AuthenticationToken {
     pub user_name: String,
     /// Expiry as milliseconds since UNIX epoch.
     pub expires_ms: u64,
+    /// Remaining lifetime reported by the issuer at receipt (`expires_in`), in milliseconds,
+    /// when the protocol reports one.
+    pub lifetime_ms: Option<u64>,
     /// Root domains this token is valid for.
     pub acceptable_root_domains: Vec<String>,
     /// One-time-use refresh token for obtaining a new authentication token
@@ -334,6 +356,9 @@ pub struct AuthorizationToken {
     pub token: String,
     /// Expiry as milliseconds since UNIX epoch.
     pub expires_ms: u64,
+    /// Remaining lifetime reported by the issuer at receipt (`expires_in`), in milliseconds,
+    /// when the protocol reports one.
+    pub lifetime_ms: Option<u64>,
     /// Root domains this token is valid for.
     pub acceptable_root_domains: Vec<String>,
 }

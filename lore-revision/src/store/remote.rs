@@ -18,6 +18,7 @@ use lore_transport::PartitionSessions;
 use lore_transport::ProtocolError;
 use lore_transport::SessionPool;
 use lore_transport::StorageSession;
+use lore_transport::quic::client::CongestionAlgorithm;
 
 use super::StoreObliterateStats;
 use crate::errors::AddressNotFound;
@@ -79,6 +80,12 @@ impl RemoteImmutableStore {
     /// See [`RemoteConnections::connecting_over`](protocol::RemoteConnections::connecting_over).
     pub fn connecting_over(mut self, storage_connections: usize) -> Self {
         self.connections = self.connections.connecting_over(storage_connections);
+        self
+    }
+
+    /// See [`RemoteConnections::congestion_algorithm`](protocol::RemoteConnections::congestion_algorithm).
+    pub fn congestion_algorithm(mut self, congestion_algorithm: CongestionAlgorithm) -> Self {
+        self.connections = self.connections.congestion_algorithm(congestion_algorithm);
         self
     }
 
@@ -542,6 +549,12 @@ impl RemoteMutableStore {
         self
     }
 
+    /// See [`RemoteConnections::congestion_algorithm`](protocol::RemoteConnections::congestion_algorithm).
+    pub fn congestion_algorithm(mut self, congestion_algorithm: CongestionAlgorithm) -> Self {
+        self.connections = self.connections.congestion_algorithm(congestion_algorithm);
+        self
+    }
+
     /// A session for ops on `partition`, as [`remote_session`] takes it.
     fn session(
         &self,
@@ -568,6 +581,12 @@ impl store::MutableStore for RemoteMutableStore {
         Some(Box::new(self.pools.hold(correlation_id)))
     }
 
+    /// Answers `key` unchanged. This store's `list` is unsupported and reports no key, so every
+    /// answer agrees with it, and the form the server's store keeps does not reach this client.
+    fn stored_typed_key(&self, key: Hash, _key_type: KeyType) -> Hash {
+        key
+    }
+
     async fn load(
         self: Arc<Self>,
         partition: Partition,
@@ -589,6 +608,7 @@ impl store::MutableStore for RemoteMutableStore {
         self: Arc<Self>,
         _repository: Partition,
         _key_type: KeyType,
+        _consistency: store::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         Err(StoreError::internal("Store does not support operation"))
     }

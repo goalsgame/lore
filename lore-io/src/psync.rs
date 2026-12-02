@@ -10,6 +10,7 @@ use crate::buffer::StableBuf;
 use crate::buffer::StableBufList;
 use crate::buffer::StableBufListMut;
 use crate::pool::SyscallPool;
+use crate::pool::SyscallTask;
 use crate::pool::retry_on_interrupt;
 
 /// Segments per vectored syscall, matching the `IOV_MAX` of 1024 on Linux
@@ -102,18 +103,7 @@ impl PsyncDriver {
     ) -> std::io::Result<B> {
         SyscallPool::global()
             .submit(move || {
-                let mut done = 0;
-                while done < len {
-                    let written =
-                        write_at_impl(&file, &buffer.as_ref()[done..len], offset + done as u64)?;
-                    if written == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
-                            "file refused further writes",
-                        ));
-                    }
-                    done += written;
-                }
+                write_all_at_impl(&file, &buffer.as_ref()[..len], offset)?;
                 Ok(buffer)
             })
             .await
@@ -174,27 +164,24 @@ impl PsyncDriver {
             .await
     }
 
+    /// Writes `data` as the whole contents of `path` in one job: through the file cache, or
+    /// with `unbuffered` as [`crate::unbuffered::write_file`] writes it, answering whether it
+    /// wrote it unbuffered.
     pub(crate) async fn write_file_bytes(
         &self,
         path: PathBuf,
         data: Bytes,
         durable: bool,
-    ) -> std::io::Result<std::fs::Metadata> {
+        unbuffered: bool,
+    ) -> std::io::Result<(std::fs::Metadata, bool)> {
         SyscallPool::global()
             .submit(move || {
-                use std::io::Write;
-                let mut file = crate::file::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .to_std_blocking()
-                    .open(path)?;
-                file.write_all(data.as_ref())?;
-                if durable {
-                    file.sync_data()?;
+                if unbuffered {
+                    crate::unbuffered::write_file(&path, &data, durable)
+                } else {
+                    crate::unbuffered::write_file_cached(&path, &data, durable)
+                        .map(|metadata| (metadata, false))
                 }
-                file.metadata()
             })
             .await
     }
@@ -311,6 +298,31 @@ impl PsyncDriver {
             .await
     }
 
+    /// Writes the concatenation of `buffers` and its padding at `offset` of `file` in one job, as
+    /// [`crate::unbuffered::write_padded_at`] writes it, answering `buffers` either way.
+    #[cfg(target_family = "windows")]
+    pub(crate) async fn write_padded_at<B: StableBufList>(
+        &self,
+        file: Arc<File>,
+        buffers: B,
+        offset: u64,
+    ) -> Result<B, (std::io::Error, B)> {
+        SyscallPool::global()
+            .submit(move || {
+                let len = buffers.byte_segments().map(<[u8]>::len).sum();
+                match crate::unbuffered::write_padded_at(
+                    &file,
+                    len,
+                    buffers.byte_segments(),
+                    offset,
+                ) {
+                    Ok(()) => Ok(buffers),
+                    Err(err) => Err((err, buffers)),
+                }
+            })
+            .await
+    }
+
     pub(crate) async fn metadata(&self, path: PathBuf) -> std::io::Result<std::fs::Metadata> {
         SyscallPool::global()
             .submit(move || std::fs::metadata(path))
@@ -348,6 +360,26 @@ impl PsyncDriver {
             .await
     }
 
+    pub(crate) async fn compare_symlinks(
+        &self,
+        from: PathBuf,
+        to: PathBuf,
+    ) -> std::io::Result<crate::Symlinks> {
+        SyscallPool::global()
+            .submit(move || {
+                if unfollowed_identity(&from)? == unfollowed_identity(&to)? {
+                    return Ok(crate::Symlinks::OneEntry);
+                }
+                Ok(match (std::fs::read_link(&from), std::fs::read_link(&to)) {
+                    (Ok(from), Ok(to)) if from == to => crate::Symlinks::Alike,
+                    (Ok(_), Ok(_)) => crate::Symlinks::Unlike,
+                    (Err(_), Err(_)) => crate::Symlinks::Neither,
+                    _ => crate::Symlinks::Apart,
+                })
+            })
+            .await
+    }
+
     pub(crate) async fn file_metadata(
         &self,
         file: Arc<File>,
@@ -355,19 +387,71 @@ impl PsyncDriver {
         SyscallPool::global().submit(move || file.metadata()).await
     }
 
+    pub(crate) async fn is_at(&self, file: Arc<File>, path: PathBuf) -> std::io::Result<bool> {
+        SyscallPool::global()
+            .submit(move || Ok(entry_identity(&path)? == Some(handle_file_id(&file)?)))
+            .await
+    }
+
+    /// Sets the length of `file`, which [`crate::holes::make_sparse`] marks sparse first where
+    /// `sparse`, in one job on the pool.
     pub(crate) async fn set_len<C: Send + 'static>(
         &self,
         file: Arc<File>,
         len: u64,
+        sparse: bool,
         completion: C,
     ) -> std::io::Result<()> {
         SyscallPool::global()
             .submit(move || {
+                if sparse {
+                    crate::holes::make_sparse(&file);
+                }
                 let set = retry_on_interrupt(|| file.set_len(len));
                 drop(completion);
                 set
             })
             .await
+    }
+
+    /// Runs [`crate::holes::empty`] on the syscall pool, in one job. Returns the pool's task, as
+    /// [`Self::next_data`] does.
+    pub(crate) fn empty(file: Arc<File>, len: u64) -> SyscallTask<std::io::Result<()>> {
+        SyscallPool::global().submit(move || crate::holes::empty(&file, len))
+    }
+
+    /// Runs [`crate::holes::next_data`] on the syscall pool. Returns the pool's task rather than
+    /// awaiting it: a forwarding `async fn` would add a level to every future awaiting this one,
+    /// which the compiler walks to prove that future `Send`.
+    pub(crate) fn next_data(
+        file: Arc<File>,
+        offset: u64,
+        mut cursor: crate::DataCursor,
+    ) -> SyscallTask<(
+        std::io::Result<Option<std::ops::Range<u64>>>,
+        crate::DataCursor,
+    )> {
+        SyscallPool::global().submit(move || {
+            let found = crate::holes::next_data(&file, offset, &mut cursor);
+            (found, cursor)
+        })
+    }
+
+    /// Runs [`crate::holes::punch_holes`] on the syscall pool, as [`Self::next_data`] runs its
+    /// lookup.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn punch_holes(
+        file: Arc<File>,
+        holes: Vec<std::ops::Range<u64>>,
+    ) -> SyscallTask<std::io::Result<()>> {
+        SyscallPool::global().submit(move || crate::holes::punch_holes(&file, &holes))
+    }
+
+    /// Runs [`crate::holes::holds_holes`] on the syscall pool, as [`Self::next_data`] runs its
+    /// lookup.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn holds_holes(file: Arc<File>) -> SyscallTask<bool> {
+        SyscallPool::global().submit(move || crate::holes::holds_holes(&file))
     }
 
     pub(crate) async fn rename(&self, from: PathBuf, to: PathBuf) -> std::io::Result<()> {
@@ -1096,6 +1180,24 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, u64)>>
     }
 }
 
+/// The device and inode numbers of the entry `path` names, a symbolic link as the link itself.
+#[cfg(target_family = "unix")]
+fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The device and inode numbers of the file `file` has open.
+#[cfg(target_family = "unix")]
+fn handle_file_id(file: &File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 /// The volume serial number and file ID of the file `path` names, symbolic links followed, and
 /// `None` where it names nothing, read through a handle opened for its attributes alone.
 ///
@@ -1105,15 +1207,9 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, u64)>>
 #[cfg(target_family = "windows")]
 fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, [u8; 16])>> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
 
-    use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-    use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 
     let file = match std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -1124,6 +1220,38 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, [u8; 1
         Err(err) if names_nothing(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
+    handle_file_id(&file).map(Some)
+}
+
+/// The volume serial number and file ID of the entry `path` names, a symbolic link or junction as
+/// the reparse point itself, read as [`entry_identity`] reads them.
+#[cfg(target_family = "windows")]
+fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<(u64, [u8; 16])> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    handle_file_id(&file)
+}
+
+/// The volume serial number and file ID of the file `file` has open, read as [`entry_identity`]
+/// reads them.
+#[cfg(target_family = "windows")]
+fn handle_file_id(file: &File) -> std::io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
+    use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the handle is open for the call, and `info` is a `FILE_ID_INFO` of the size passed,
     // which the call writes.
@@ -1136,7 +1264,7 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, [u8; 1
         )
     };
     if queried != 0 {
-        return Ok(Some((info.VolumeSerialNumber, info.FileId.Identifier)));
+        return Ok((info.VolumeSerialNumber, info.FileId.Identifier));
     }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open for the call, and `info` is the structure the call writes.
@@ -1146,7 +1274,7 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, [u8; 1
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     let mut identifier = [0u8; 16];
     identifier[..8].copy_from_slice(&index.to_le_bytes());
-    Ok(Some((u64::from(info.dwVolumeSerialNumber), identifier)))
+    Ok((u64::from(info.dwVolumeSerialNumber), identifier))
 }
 
 /// Adds the owner's write permission to the directory `path` names itself, through a handle that
@@ -1197,6 +1325,12 @@ pub(crate) fn std_stat(path: &std::path::Path) -> std::io::Result<crate::Stat> {
     std::fs::metadata(path).map(|metadata| crate::Stat::from(&metadata))
 }
 
+/// What [`IoDriver::stat`](crate::IoDriver::stat) answers for `path`, read on the calling
+/// thread, for a caller on a blocking thread that reads many paths. Blocking.
+pub fn stat_blocking(path: &std::path::Path) -> std::io::Result<crate::Stat> {
+    stat_impl(path)
+}
+
 #[cfg(not(target_family = "windows"))]
 fn stat_impl(path: &std::path::Path) -> std::io::Result<crate::Stat> {
     std_stat(path)
@@ -1224,6 +1358,7 @@ fn symlink_stat_impl(path: &std::path::Path) -> std::io::Result<crate::Stat> {
     attribute_stat(path, false).unwrap_or_else(|| {
         std::fs::symlink_metadata(path).map(|metadata| crate::Stat {
             kind: crate::stat::attribute_kind(metadata.file_attributes()),
+            reparse_point: crate::stat::is_reparse_point(metadata.file_attributes()),
             ..crate::Stat::from(&metadata)
         })
     })
@@ -1301,6 +1436,22 @@ fn write_at_impl(file: &File, buffer: &[u8], offset: u64) -> std::io::Result<usi
     crate::overlapped::write_at(file, buffer, offset)
 }
 
+/// Writes all of `data` at `offset` of `file`, looping over short writes.
+pub(crate) fn write_all_at_impl(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        let written = write_at_impl(file, &data[done..], offset + done as u64)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "file refused further writes",
+            ));
+        }
+        done += written;
+    }
+    Ok(())
+}
+
 /// Writes `buffers` to `file` from its start and, with `durable`, syncs it. The segments are
 /// released once the kernel has the bytes, before the sync, which touches the page cache rather
 /// than the caller's memory, and `file` is closed by the time it returns, so that the caller can
@@ -1323,6 +1474,109 @@ fn write_segments<B: StableBufList>(file: File, buffers: B, durable: bool) -> st
         file.sync_all()?;
     }
     Ok(())
+}
+
+/// Flushes `file`'s data and metadata past its drive's cache: through `fcntl(F_FULLFSYNC)` on
+/// macOS, where a flush otherwise stops at that cache, and through `fsync` on other Unix systems.
+/// `File::sync_all` makes the same call on macOS; this makes it itself, so a test can count it.
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_full(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    #[cfg(feature = "test-util")]
+    test_util::FULL_SYNCS.with(|count| count.set(count.get() + 1));
+    // SAFETY: the descriptor is open for the duration of the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Flushes `file`'s data and metadata past its drive's cache: through `fcntl(F_FULLFSYNC)` on
+/// macOS, where a flush otherwise stops at that cache, and through `fsync` on other Unix systems.
+#[cfg(all(target_family = "unix", not(target_os = "macos")))]
+pub(crate) fn sync_full(file: &File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+/// Flushes the directory `path` to disk, so the entries created, renamed or removed in it survive
+/// a power loss, through [`sync_full`].
+/// Windows has no call that flushes a directory, so there it does nothing. Blocking.
+#[cfg(target_family = "unix")]
+pub fn sync_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)?;
+    sync_full(&dir)
+}
+
+/// Flushes the directory `path` to disk. Windows has no call that flushes a directory, so this
+/// does nothing. Blocking.
+#[cfg(target_family = "windows")]
+pub fn sync_dir(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Flushes the directory that holds `path` through [`sync_dir`], the working directory for a
+/// bare name.
+pub(crate) fn sync_dir_of(path: &std::path::Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+        Some(_) => sync_dir(std::path::Path::new(".")),
+        None => Ok(()),
+    }
+}
+
+/// Creates the directory `path`, but none of its parents, so a missing parent fails with
+/// `NotFound`. An existing directory at `path` is success, as [`forgive_existing_dir`] has it.
+/// Blocking.
+pub fn create_dir_in_existing_parent(path: &std::path::Path) -> std::io::Result<()> {
+    forgive_existing_dir(std::fs::create_dir(path), path)
+}
+
+/// Creates the directory `path` and its missing parents, on Unix with mode `0o700` before the
+/// umask, so that no other account can add to them, and flushes each directory it creates one in
+/// through [`sync_dir`]. An existing directory at `path` is success. Blocking.
+pub fn create_dir_all_private(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_family = "unix")]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    };
+    #[cfg(not(target_family = "unix"))]
+    let builder = std::fs::DirBuilder::new();
+    create_dir_and_parents(&builder, path)
+}
+
+/// Creates `path` through `builder`, after its missing parents, and flushes each directory it
+/// creates one in. Recurses once per missing parent, as `std::fs::create_dir_all` does.
+fn create_dir_and_parents(
+    builder: &std::fs::DirBuilder,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    let created = match builder.create(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            else {
+                return Err(err);
+            };
+            create_dir_and_parents(builder, parent)?;
+            builder.create(path)
+        }
+        created => created,
+    };
+    match created {
+        Ok(()) => sync_dir_of(path),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(target_family = "unix")]
@@ -1508,4 +1762,19 @@ fn write_vectored_impl<B: StableBufList>(
         offset += done as u64;
     }
     Ok(total)
+}
+
+/// The count of flushes [`sync_full`] makes through `F_FULLFSYNC`, per thread.
+#[cfg(all(target_os = "macos", feature = "test-util"))]
+pub mod test_util {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static FULL_SYNCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// How many `F_FULLFSYNC` flushes this thread has made.
+    pub fn full_syncs_on_this_thread() -> usize {
+        FULL_SYNCS.with(Cell::get)
+    }
 }

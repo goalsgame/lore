@@ -17,6 +17,7 @@ file/directory state after each operation.
 
 import logging
 import os
+import shutil
 
 import pytest
 from lore_parsers import find_status_entry, parse_jsonl, parse_status_json
@@ -1718,18 +1719,19 @@ def test_commit_dirty_only_move_reverted_in_tree(new_lore_repo):
 
 @pytest.mark.smoke
 def test_commit_warns_of_a_dirty_only_move_a_staged_add_displaces(new_lore_repo):
-    """A dirty-only move whose committed path a staged new file takes is left
+    """A dirty-only move whose committed path a staged new file takes, staged by
+    a scan of the directory above that path, which leaves the move out, is left
     out of the sealed tree, which holds the staged file alone at that path. The
     commit succeeds with a warning to the user, and the moved file is pending
     as an add afterward."""
     repo: Lore = new_lore_repo()
-    commit_base(repo, {"base.txt": "base\n", "other.txt": "other\n"})
+    commit_base(repo, {"s/base.txt": "base\n", "other.txt": "other\n"})
 
-    os.rename(repo._fix_path("base.txt"), repo._fix_path("moved.txt"))
-    repo.dirty_move("base.txt", "moved.txt", offline=True)
-    with repo.open_file("base.txt", "w+") as f:
+    os.rename(repo._fix_path("s/base.txt"), repo._fix_path("moved.txt"))
+    repo.dirty_move("s/base.txt", "moved.txt", offline=True)
+    with repo.open_file("s/base.txt", "w+") as f:
         f.write("replacement content\n")
-    repo.stage("base.txt", offline=True)
+    repo.stage("s", scan=True, offline=True)
 
     output = repo.commit("replace base", offline=True)
     assert any(line.startswith("[Warn]") for line in output.splitlines()), (
@@ -1753,7 +1755,7 @@ def test_commit_warns_of_a_dirty_only_move_a_staged_add_displaces(new_lore_repo)
     assert "moved.txt" not in dump, (
         f"the displaced move must be left out of the sealed tree:\n{dump}"
     )
-    with repo.open_file("base.txt", "r") as f:
+    with repo.open_file("s/base.txt", "r") as f:
         assert f.read() == "replacement content\n", "the staged file stays on disk"
 
 
@@ -5360,13 +5362,10 @@ def test_chain_add_scan_switch_reset_keeps_untracked(new_lore_repo):
 
 
 @pytest.mark.smoke
-@pytest.mark.skip(
-    reason="move/copy not fully implemented yet; asserts the intended behavior, re-enable when full move/copy support lands"
-)
 def test_chain_move_scan_switch_status(new_lore_repo):
     """Chain (move -> scan -> switch -> reset): dirty_move old.txt -> new.txt
     -> status (move/fromPath) -> status --scan -> switch(other) -> status ->
-    reset(new.txt) clears the tracking.
+    reset(new.txt) undoes the move.
 
     Invariant: a dirty MOVE keeps action=move with fromPath=source through a
     no-scan status, through a --scan (the rename is still on disk), AND across a
@@ -5436,8 +5435,9 @@ def test_chain_move_scan_switch_status(new_lore_repo):
         msg="dirty move provenance must survive a same-revision switch, not downgrade to add",
     )
 
-    # Reset closes the chain: the destination's tracking is cleared.
+    # Reset closes the chain: the move is undone.
     repo.reset("new.txt", offline=True)
+    assert _chain_read(repo, "old.txt") == "movable content", "move source restored"
     after = get_status_files(repo)
     assert_file_set(after, [], msg="no-scan clean after resetting the move destination")
 
@@ -7685,9 +7685,6 @@ def test_branchreset_refuses_staged_delete_nested(new_lore_repo):
 
 
 @pytest.mark.smoke
-@pytest.mark.skip(
-    reason="move/copy not fully implemented yet; asserts the intended behavior, re-enable when full move/copy support lands"
-)
 def test_commit_staged_move(new_lore_repo):
     """Committing a staged move (rename on disk + dirty_move + stage) records
     the rename in the sealed tree: the destination is present, the source is
@@ -7766,12 +7763,10 @@ def test_commit_staged_copy(new_lore_repo):
 
 
 @pytest.mark.smoke
-@pytest.mark.skip(
-    reason="move/copy not fully implemented yet; asserts the intended behavior, re-enable when full move/copy support lands"
-)
 def test_reset_dirty_move(new_lore_repo):
-    """Resetting a dirty move (action=move/fromPath=source) restores the source
-    on disk, removes the destination, and leaves a clean status."""
+    """Resetting both ends of a dirty move (action=move/fromPath=source) undoes
+    it: the source holds the committed content again, the destination is gone,
+    and status is clean with and without --scan."""
     repo: Lore = new_lore_repo()
     commit_base(repo, {"old.txt": "movable content\n"})
 
@@ -7783,20 +7778,40 @@ def test_reset_dirty_move(new_lore_repo):
         before, "new.txt", action="move", dirty=True, staged=False, from_path="old.txt"
     )
 
-    repo.reset("new.txt", offline=True)
+    repo.reset(["old.txt", "new.txt"], offline=True)
 
-    assert os.path.exists(repo._fix_path("old.txt")), (
-        "reset must restore the move source"
+    assert _chain_read(repo, "old.txt") == "movable content\n", (
+        "reset must restore the move source with its committed content"
     )
-    with repo.open_file("old.txt", "r") as f:
-        assert f.read() == "movable content\n", (
-            "restored source content must match committed"
-        )
+    assert not _chain_exists(repo, "new.txt"), "reset must remove the move destination"
 
     no_scan = get_status_files(repo)
     assert_file_set(no_scan, [], msg="status clean after resetting the dirty move")
     scanned = get_status_files_twice(repo, scan=True)
     assert_file_set(scanned, [], msg="--scan agrees the tree is clean after move reset")
+
+
+@pytest.mark.smoke
+def test_reset_moves_a_dirty_move_back_into_a_directory_the_working_tree_lost(
+    new_lore_repo,
+):
+    """Resetting the destination of a dirty move whose source directories the
+    working tree no longer holds creates them and moves the file back into them."""
+    repo: Lore = new_lore_repo()
+    commit_base(repo, {"d/e/old.txt": "movable content\n", "other.txt": "other\n"})
+
+    os.rename(repo._fix_path("d/e/old.txt"), repo._fix_path("new.txt"))
+    repo.dirty_move("d/e/old.txt", "new.txt", offline=True)
+    shutil.rmtree(repo._fix_path("d"))
+
+    repo.reset(["new.txt"], offline=True)
+
+    assert _chain_read(repo, "d/e/old.txt") == "movable content\n", (
+        "reset must move the file back into the directories it creates"
+    )
+    assert not _chain_exists(repo, "new.txt"), "reset must remove the move destination"
+    scanned = get_status_files_twice(repo, scan=True)
+    assert_file_set(scanned, [], msg="--scan agrees the tree is clean after the reset")
 
 
 @pytest.mark.smoke

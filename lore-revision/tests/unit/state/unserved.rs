@@ -1160,18 +1160,16 @@ async fn an_unserved_mark_keeps_a_clean_directorys_staged_action() {
         assert!(held.is_staged_move(), "the staged move stands");
         assert!(held.is_dirty());
 
-        // A forced base mark of a dirty node replaces its action, as before.
+        // A forced mark keeps it too.
         mark(
             &state,
             &repository,
             t.c,
-            Mark::dirty(NodeFlags::Dirty, Ext::Keep, true),
+            Mark::dirty(NodeFlags::DirtyDelete, Ext::Keep, true),
         )
         .await;
-        assert_eq!(
-            record(&state, &repository, t.c).await.flags & NodeFlags::ActionBits.bits(),
-            0
-        );
+        let held = record(&state, &repository, t.c).await;
+        assert!(held.is_staged_move() && !held.is_staged_delete());
     })
     .await;
 }
@@ -1351,14 +1349,15 @@ async fn a_scan_chain_below_or_at_a_file_or_a_link_adds_nothing() {
 }
 
 /// The scan's directory chain refuses a name no add would store, anywhere in its path, before it
-/// adds anything: a separator in a name, or a name over the length bound.
+/// adds anything: a separator in a name, an invalid argument, or a name over the length bound,
+/// `Oversized`.
 #[tokio::test]
 async fn a_scan_chain_with_an_unstorable_name_adds_nothing() {
     with_state(|repository, state| async move {
         let t = chain(&state, &repository).await;
 
         let long = format!("a/b/new/{}", "n".repeat(MAX_NODE_NAME_LEN + 1));
-        for path in ["a/b/new/x\\y", long.as_str()] {
+        for (path, too_long) in [("a/b/new/x\\y", false), (long.as_str(), true)] {
             let error = lore_revision::state::os_diff::ensure_scan_dir_chain(
                 repository.clone(),
                 state.clone(),
@@ -1367,7 +1366,14 @@ async fn a_scan_chain_with_an_unstorable_name_adds_nothing() {
             )
             .await
             .expect_err("an unstorable name is refused");
-            assert!(!error.is_node_not_found(), "{error}");
+            assert!(
+                if too_long {
+                    error.is_oversized()
+                } else {
+                    error.is_invalid_arguments()
+                },
+                "{error}"
+            );
             assert!(
                 state
                     .find_subnode(repository.clone(), t.b, hash_string("new"))
@@ -2455,6 +2461,57 @@ async fn an_unserved_detach_its_condition_refuses_leaves_the_directories_above_c
             assert!(!held.is_discarded(), "{name} stands");
             assert!(!held.is_dirty(), "{name} stays clean");
         }
+    })
+    .await;
+}
+
+/// The root block of a State that stores nothing stays in memory once a node in it was read, as
+/// a block read from the store does: read again, it is the same block.
+#[tokio::test]
+async fn the_root_block_of_an_empty_state_stays_in_memory_once_read() {
+    with_state(|repository, state| async move {
+        let read = state
+            .block(repository.clone(), NodeBlock::index(ROOT_NODE))
+            .await
+            .expect("reading the root block");
+        let address = Arc::as_ptr(&read);
+        drop(read);
+
+        let resident = state
+            .resident_block(NodeBlock::index(ROOT_NODE))
+            .expect("the root block is in memory");
+        assert_eq!(Arc::as_ptr(&resident), address);
+    })
+    .await;
+}
+
+/// A dirty rewrite, of content the working tree holds, keeps the file's unmergeability decision,
+/// which the working tree doesn't hold, while a plain rewrite takes the mode it is given.
+#[tokio::test]
+async fn a_dirty_rewrite_keeps_the_unmergeability_decision() {
+    with_state(|repository, state| async move {
+        let t = chain(&state, &repository).await;
+        edit(&state, &repository, t.f, |node| {
+            node.mode = NodeFileMode::UNMERGEABLE;
+        })
+        .await;
+        rewrite(
+            &state,
+            &repository,
+            t.f,
+            &content(5, 2, 0),
+            Rewrite::Dirty(NodeFlags::DirtyModify, NodeExtFlags::LocalContent),
+        )
+        .await
+        .expect("rewrite");
+        assert_eq!(
+            record(&state, &repository, t.f).await.mode,
+            0o644 | NodeFileMode::UNMERGEABLE
+        );
+        rewrite(&state, &repository, t.f, &content(6, 2, 0), Rewrite::Plain)
+            .await
+            .expect("rewrite");
+        assert_eq!(record(&state, &repository, t.f).await.mode, 0o644);
     })
     .await;
 }

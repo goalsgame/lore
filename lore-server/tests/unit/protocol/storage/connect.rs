@@ -289,7 +289,7 @@ mod authorized_connect {
 
     fn legacy_authorizer() -> Arc<dyn RepositoryAuthorizer> {
         Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         ))
     }
 
@@ -331,9 +331,11 @@ mod authorized_connect {
             repository: RepositoryId,
             action: Action,
         ) -> Result<(), tonic::Status> {
-            AuthClientAuthorizer::new("https://auth.invalid".to_string())
-                .check_repository_access(token, repository, action)
-                .await
+            AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+                "https://auth.invalid",
+            ))
+            .check_repository_access(token, repository, action)
+            .await
         }
 
         async fn granted_actions(
@@ -349,9 +351,11 @@ mod authorized_connect {
             {
                 return Ok(None);
             }
-            AuthClientAuthorizer::new("https://auth.invalid".to_string())
-                .granted_actions(token, repository)
-                .await
+            AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+                "https://auth.invalid",
+            ))
+            .granted_actions(token, repository)
+            .await
         }
     }
 
@@ -369,13 +373,17 @@ mod authorized_connect {
             .await
             .unwrap();
             assert_eq!(
-                connection_permits(&context, authorizer.as_ref(), Action::Write).await,
+                connection_permits(&context, authorizer.as_ref(), Action::Write)
+                    .await
+                    .unwrap(),
                 Some(permissions.contains(&"write"))
             );
         }
         assert!(context.get::<PartitionGrants>().is_none());
         assert_eq!(
-            connection_permits(&context, authorizer.as_ref(), Action::Read).await,
+            connection_permits(&context, authorizer.as_ref(), Action::Read)
+                .await
+                .unwrap(),
             Some(true)
         );
     }

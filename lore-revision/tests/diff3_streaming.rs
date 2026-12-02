@@ -316,6 +316,7 @@ mod tests {
                 name.to_string(),
                 None,
                 String::new(),
+                None,
                 false,
             )
             .await
@@ -2240,6 +2241,7 @@ mod tests {
                     Some(1),
                     None, // history_walk_concurrency: default
                     None, // graft_view: no grafting
+                    lore_revision::revision::LinkSettlement::Tree,
                     tx,
                 ));
                 // Drain any items the producer emits before erroring.

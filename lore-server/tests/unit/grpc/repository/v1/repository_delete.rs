@@ -9,11 +9,13 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
+use lore_revision::state::allow_all_repositories;
 use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::auth::jwt::ResourcePermission;
 use lore_server::authnz::global_grants_authorizer::GlobalGrantsAuthorizer;
 use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
+use lore_server::authnz::repository_authorizer::AuthClientAuthorizer;
 use lore_server::authnz::repository_authorizer::RawToken;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
 use lore_server::authnz::repository_registry::RepositoryRegistry;
@@ -24,6 +26,7 @@ use rand::random;
 use tonic::Request;
 
 use crate::store::test_support::test_store_create;
+use crate::util::test_support::auth_channel;
 
 struct TestInstrumentProvider;
 
@@ -43,6 +46,7 @@ async fn seed_repository(
         immutable_store,
         mutable_store,
         id,
+        allow_all_repositories(),
     ));
     let metadata_hash = repository::metadata_store(
         repository.clone(),
@@ -195,9 +199,15 @@ async fn a_registry_is_asked_only_after_the_token_check() {
         test_store_create().await.expect("Failed to create stores");
 
     Box::pin(LORE_CONTEXT.scope(execution, async move {
-        for registry in [
-            RepositoryRegistry::AuthService("http://127.0.0.1:1".to_string()),
-            RepositoryRegistry::UserService("http://127.0.0.1:1".to_string()),
+        for (name, registry) in [
+            (
+                "AuthService",
+                RepositoryRegistry::AuthService(auth_channel("http://127.0.0.1:1")),
+            ),
+            (
+                "UserService",
+                RepositoryRegistry::UserService(auth_channel("http://127.0.0.1:1")),
+            ),
         ] {
             let id = random::<RepositoryId>();
             seed_repository(immutable_store.clone(), mutable_store.clone(), id, "alice").await;
@@ -215,7 +225,7 @@ async fn a_registry_is_asked_only_after_the_token_check() {
             assert_eq!(
                 status.code(),
                 tonic::Code::PermissionDenied,
-                "{registry}: refused before asking the registry"
+                "{name}: refused before asking the registry"
             );
 
             let status = handler(
@@ -231,13 +241,14 @@ async fn a_registry_is_asked_only_after_the_token_check() {
             assert_ne!(
                 status.code(),
                 tonic::Code::PermissionDenied,
-                "{registry}: owner passes the local check and reaches the registry"
+                "{name}: owner passes the local check and reaches the registry"
             );
 
             let repository = Arc::new(RepositoryContext::new_server_context(
                 immutable_store.clone(),
                 mutable_store.clone(),
                 id,
+                allow_all_repositories(),
             ));
             assert_eq!(
                 repository::id_from_name(repository, "the-repository")
@@ -359,7 +370,8 @@ async fn the_creator_may_delete_without_owner_or_admin() {
 
 /// The creator may delete only while they hold `write` on the repository:
 /// on Tier 2 a creator whose token grants another repository only is
-/// refused, and `write` on this one restores the creator's right.
+/// answered as for a missing repository, and `write` on this one restores
+/// the creator's right.
 #[tokio::test]
 async fn the_creator_must_reach_the_repository_to_delete() {
     let (immutable_store, mutable_store, execution) =
@@ -379,7 +391,7 @@ async fn the_creator_must_reach_the_repository_to_delete() {
         )
         .await
         .expect_err("a creator with no grant on the repository may not delete");
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(status.code(), tonic::Code::NotFound);
 
         handler(
             creator_request(id, id),
@@ -391,6 +403,49 @@ async fn the_creator_must_reach_the_repository_to_delete() {
         )
         .await
         .expect("a creator who reaches the repository may delete");
+    }))
+    .await;
+}
+
+/// On the auth-service tier an access token's grants are its `resources`
+/// claim. Deleting a repository the claim does not name is answered exactly as
+/// deleting a missing one, so the token cannot tell which ids exist.
+#[tokio::test]
+async fn a_repository_the_token_cannot_look_up_is_answered_as_missing() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
+            crate::util::test_support::auth_channel("https://auth.invalid"),
+        ));
+        let existing = random::<RepositoryId>();
+        let missing = random::<RepositoryId>();
+        let granted = random::<RepositoryId>();
+        seed_repository(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            existing,
+            "alice",
+        )
+        .await;
+
+        let mut answers = Vec::new();
+        for id in [existing, missing] {
+            let status = handler(
+                creator_request(id, granted),
+                &RepositoryRegistry::Unregistered,
+                &authorizer,
+                immutable_store.clone(),
+                mutable_store.clone(),
+                &TestInstrumentProvider,
+            )
+            .await
+            .expect_err("the token names neither repository");
+            assert_eq!(status.code(), tonic::Code::NotFound);
+            answers.push(status.message().replace(&id.to_string(), "<id>"));
+        }
+        assert_eq!(answers[0], answers[1]);
     }))
     .await;
 }
@@ -431,10 +486,99 @@ mod zero_repository_id {
                 immutable_store,
                 mutable_store,
                 namespace_root,
+                allow_all_repositories(),
             ));
             repository::metadata_hash(repository)
                 .await
                 .expect("the stored metadata must survive");
+        }))
+        .await;
+    }
+}
+
+mod cancelled_request {
+    use lore_revision::runtime::Cancellation;
+    use lore_server::util::core_hop::with_request_cancellation;
+
+    use super::*;
+
+    /// A cancelled delete answers CANCELLED before it tears down any of the repository.
+    #[tokio::test]
+    async fn answers_cancelled_and_deletes_nothing() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let id = random::<RepositoryId>();
+            seed_repository(immutable_store.clone(), mutable_store.clone(), id, "alice").await;
+
+            let cancellation = Cancellation::new();
+            cancellation.cancel();
+            let status = with_request_cancellation(
+                cancellation,
+                handler(
+                    delete_request(id, AuthorizationToken::default()),
+                    &RepositoryRegistry::Unregistered,
+                    &allow_all(),
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    &TestInstrumentProvider,
+                ),
+            )
+            .await
+            .expect_err("a cancelled delete stops before it deletes");
+            assert_eq!(status.code(), tonic::Code::Cancelled, "{status:?}");
+
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                id,
+                allow_all_repositories(),
+            ));
+            repository::metadata_hash(repository.clone())
+                .await
+                .expect("the stored metadata survives");
+            let mapped = repository::id_from_name(repository, "the-repository")
+                .await
+                .expect("the name still maps to the repository");
+            assert_eq!(mapped, id);
+        }))
+        .await;
+    }
+}
+
+mod name_race {
+    use super::*;
+    use crate::store::test_support::RacedNameWriteStore;
+    use crate::store::test_support::bound_id;
+
+    /// Another repository binds the deleted repository's name after the delete read it. The delete
+    /// keeps that binding.
+    #[tokio::test]
+    async fn a_delete_keeps_a_name_another_repository_bound_since() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let id = random::<RepositoryId>();
+            let other = random::<RepositoryId>();
+            seed_repository(immutable_store.clone(), mutable_store.clone(), id, "alice").await;
+
+            handler(
+                delete_request(id, non_creator(&[])),
+                &RepositoryRegistry::Unregistered,
+                &allow_all(),
+                immutable_store.clone(),
+                RacedNameWriteStore::binding(mutable_store.clone(), other),
+                &TestInstrumentProvider,
+            )
+            .await
+            .expect("the delete succeeds");
+
+            assert_eq!(
+                bound_id(immutable_store, mutable_store, "the-repository").await,
+                other
+            );
         }))
         .await;
     }

@@ -16,12 +16,15 @@ use lore_proto::lore::user::v1::RepositoryListRequest;
 use lore_proto::lore::user::v1::RepositoryListResponse;
 use lore_proto::lore::user::v1::RepositoryRegisterRequest;
 use lore_proto::lore::user::v1::RepositoryRegisterResponse;
+use lore_proto::lore::user::v1::RepositoryRenameRequest;
+use lore_proto::lore::user::v1::RepositoryRenameResponse;
 use lore_proto::lore::user::v1::RepositoryUnregisterRequest;
 use lore_proto::lore::user::v1::RepositoryUnregisterResponse;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryService;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryServiceServer;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::allow_all_repositories;
 use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -59,6 +62,7 @@ async fn stores_holding(ids: &[RepositoryId]) -> (Arc<dyn ImmutableStore>, Arc<d
         immutable.clone(),
         mutable.clone(),
         Context::default().into(),
+        allow_all_repositories(),
     ));
     for (index, id) in ids.iter().enumerate() {
         repository::store_name_to_id(context.clone(), format!("repository-{index}"), *id)
@@ -619,6 +623,7 @@ async fn construction_agrees_with_selection() {
             auth.as_ref(),
             auth_url,
             user_url,
+            &lore_server::settings::AuthServiceClientSettings::DEFAULT,
             immutable.clone(),
             mutable.clone(),
         )
@@ -709,6 +714,13 @@ impl RepositoryRegistryService for Registry {
     ) -> Result<tonic::Response<RepositoryUnregisterResponse>, Status> {
         Err(Status::unimplemented("not under test"))
     }
+
+    async fn repository_rename(
+        &self,
+        _request: tonic::Request<RepositoryRenameRequest>,
+    ) -> Result<tonic::Response<RepositoryRenameResponse>, Status> {
+        Err(Status::unimplemented("not under test"))
+    }
 }
 
 async fn serve(repositories: Vec<Vec<u8>>) -> (String, Arc<Registry>) {
@@ -738,7 +750,7 @@ async fn repository_registry_catalog_pages_the_stream() {
     streamed.push(ids[2].as_ref().to_vec());
     streamed.push(vec![1, 2, 3]);
     let (url, registry) = serve(streamed).await;
-    let catalog = RepositoryRegistryCatalog::new(url);
+    let catalog = RepositoryRegistryCatalog::new(crate::util::test_support::auth_channel(&url));
     let claims = AuthorizationToken::default();
     let token = VerifiedToken {
         raw: "raw.jwt",
@@ -776,7 +788,9 @@ async fn repository_registry_catalog_pages_the_stream() {
 async fn repository_registry_catalog_lists_everything_through_list_all() {
     let ids = identifiers(3);
     let (url, _) = serve(ids.iter().map(|id| id.as_ref().to_vec()).collect()).await;
-    let catalog: Arc<dyn RepositoryCatalog> = Arc::new(RepositoryRegistryCatalog::new(url));
+    let catalog: Arc<dyn RepositoryCatalog> = Arc::new(RepositoryRegistryCatalog::new(
+        crate::util::test_support::auth_channel(&url),
+    ));
     let mut expected = ids.clone();
     expected.sort_unstable();
     assert_eq!(catalog.list_all(None, BUDGET).await.unwrap(), expected);
@@ -788,16 +802,18 @@ async fn repository_registry_catalog_lists_everything_through_list_all() {
 async fn repository_registry_catalog_refuses_a_stream_over_the_limit() {
     let ids = identifiers(4);
     let (url, _) = serve(ids.iter().map(|id| id.as_ref().to_vec()).collect()).await;
-    let err = RepositoryRegistryCatalog::with_limit(url.clone(), 3)
-        .list_repositories(None, None, None)
-        .await
-        .unwrap_err();
+    let err =
+        RepositoryRegistryCatalog::with_limit(crate::util::test_support::auth_channel(&url), 3)
+            .list_repositories(None, None, None)
+            .await
+            .unwrap_err();
     assert_eq!(err.code(), Code::ResourceExhausted);
 
-    let (listed, _) = RepositoryRegistryCatalog::with_limit(url, 4)
-        .list_repositories(None, None, None)
-        .await
-        .unwrap();
+    let (listed, _) =
+        RepositoryRegistryCatalog::with_limit(crate::util::test_support::auth_channel(&url), 4)
+            .list_repositories(None, None, None)
+            .await
+            .unwrap();
     assert_eq!(listed.len(), 4);
 }
 
