@@ -17,21 +17,21 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use lore_base::error::InvalidArguments;
+use lore_base::error::Oversized;
 use lore_base::error::SlowDown;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeMoveCompleteEventData;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreString;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
+use lore_revision::node::NodeNameError;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::node::SiblingCycleGuard;
 use lore_revision::node::validate_node_name_for_store;
@@ -53,7 +53,16 @@ use crate::revision_tree::handle::RevisionTreeInternal;
 
 /// One node to move. The node must already exist and must not be the root.
 #[repr(C)]
-#[derive(Clone, Debug, Default, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreRevisionTreeMoveEntry {
     /// Caller-chosen id echoed back as `entry_id` on this entry's `MOVE_COMPLETE`
     pub entry_id: u64,
@@ -67,7 +76,16 @@ pub struct LoreRevisionTreeMoveEntry {
 
 /// Arguments for `lore_revision_tree_move`.
 #[repr(C)]
-#[derive(Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(move_node_impl)]
 pub struct LoreRevisionTreeMoveArgs {
     /// Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
@@ -82,6 +100,7 @@ pub struct LoreRevisionTreeMoveArgs {
 #[error_set]
 enum MoveError {
     InvalidArguments,
+    Oversized,
     SlowDown,
 }
 
@@ -92,20 +111,6 @@ impl MoveError {
         Self::from(InvalidArguments {
             reason: reason.into(),
         })
-    }
-}
-
-impl EventError for MoveError {
-    fn translated(&self) -> LoreError {
-        match self {
-            MoveError::InvalidArguments(_) => LoreError::InvalidArguments,
-            MoveError::SlowDown(_) => LoreError::SlowDown,
-            MoveError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
     }
 }
 
@@ -134,17 +139,6 @@ fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
     .send();
 }
 
-/// The code the batch terminal reports for a finished call.
-#[lore_macro::test_pub]
-fn batch_error_code(result: &Result<(), MoveError>) -> LoreErrorCode {
-    match result {
-        Ok(()) => LoreErrorCode::None,
-        Err(MoveError::InvalidArguments(_)) => LoreErrorCode::InvalidArguments,
-        Err(MoveError::SlowDown(_)) => LoreErrorCode::SlowDown,
-        Err(MoveError::Internal(_)) => LoreErrorCode::Internal,
-    }
-}
-
 /// Reject the whole batch as a bad argument, attributing it to `entry_id`.
 ///
 /// The batch index goes into the reason as well, because a caller may leave
@@ -155,16 +149,32 @@ fn reject(entry_id: u64, entry_index: usize, reason: &str) -> MoveError {
     MoveError::invalid(format!("entry {entry_index}: {reason}"))
 }
 
+/// Reject the whole batch for an entry whose name the node name table refuses, as [`reject`]
+/// does: as `Oversized` where the name is over its length bound, the code a size bound fails
+/// with, and as an invalid argument otherwise.
+fn reject_name(entry_id: u64, entry_index: usize, error: NodeNameError) -> MoveError {
+    match error {
+        NodeNameError::Oversized(oversized) => {
+            emit_move_error(entry_id, LoreErrorCode::Oversized);
+            let context = format!("entry {entry_index}: {}", oversized.context);
+            MoveError::Oversized(
+                Oversized { context }.chain_err(oversized, "checking the entry's name"),
+            )
+        }
+        error => reject(entry_id, entry_index, &error.to_string()),
+    }
+}
+
 /// Reject the whole batch because the tree could not be read, keeping the underlying
-/// failure as context. Not the caller's fault, so it reports `SLOW_DOWN` for a `SlowDown` of
-/// the State, `INTERNAL` otherwise.
+/// failure as context. Not the caller's fault, so the entry reports the failure's own code,
+/// and the call `SLOW_DOWN` for a `SlowDown` of the State, `INTERNAL` otherwise.
 fn reject_internal(
     entry_id: u64,
     entry_index: usize,
     error: StateError,
     context: &str,
 ) -> MoveError {
-    emit_move_error(entry_id, EntryFailure::of(&error).code());
+    emit_move_error(entry_id, LoreErrorCode::from_ffi_code(error.ffi_code()));
     state_failure(error, &format!("entry {entry_index}: {context}"))
 }
 
@@ -376,7 +386,7 @@ async fn plan_entries(
             ));
         }
         if let Err(error) = validate_node_name_for_store(name) {
-            return Err(reject(entry_id, index, &error.to_string()));
+            return Err(reject_name(entry_id, index, error));
         }
         if entry.node_id == ROOT_NODE {
             return Err(reject(
@@ -600,7 +610,7 @@ async fn apply_plan(
                 emit_move_error(item.entry_id, kind.code());
                 if failure
                     .as_deref()
-                    .is_none_or(|kept| kind > EntryFailure::of(kept))
+                    .is_none_or(|kept| kind.outranks(EntryFailure::of(kept)))
                 {
                     failure = Some(Box::new(error));
                 }
@@ -608,6 +618,17 @@ async fn apply_plan(
         }
     }
 
+    let drained = if state.holds_promoted_moves() {
+        Box::pin(lore_revision::file::stage::stage_promoted_moves_of_call(
+            &context,
+            state,
+            Some(permit),
+        ))
+        .await
+        .map(drop)
+    } else {
+        Ok(())
+    };
     if let Some(error) = failure {
         let failed = total - applied;
         return Err(state_failure(
@@ -615,6 +636,9 @@ async fn apply_plan(
             &format!("{failed}/{total} node moves failed"),
         ));
     }
+    drained.map_err(|error| {
+        MoveError::internal_with_context(error, "stage the moves of directories moves landed in")
+    })?;
     Ok(())
 }
 
@@ -667,10 +691,10 @@ async fn apply_plan(
 /// string the call carries and rejects the call before dispatching it, so no per-entry
 /// terminal fires for it.
 ///
-/// Atomicity covers the rules checked here, which is every rule a caller can break
-/// through the arguments. A failure after the checks pass — a block that cannot be
-/// read, or a tree changing under the call — reports `INTERNAL` for that entry and for
-/// the batch. An entry the tree gave up on under load, heavy concurrent change or a store
+/// Atomicity covers the rules checked here, which is every rule a caller can break through
+/// the arguments. A failure after the checks pass — a block that cannot be read, or a tree
+/// changing under the call — fails that entry with the State's own code and the batch with
+/// `INTERNAL`. An entry the tree gave up on under load, heavy concurrent change or a store
 /// asking it to slow down, reports `SLOW_DOWN`, in its checks or after, which a caller can
 /// retry, and so does the batch where nothing failed otherwise. Either may leave earlier
 /// entries applied: nothing is rolled back, the handle stays usable, and no revision is
@@ -689,12 +713,12 @@ async fn apply_plan(
 /// for the permit. A delete holds the permit for its whole batch too, so moves and deletes
 /// apply one after the other (H18). A commit cannot interleave at all: it claims the
 /// handle exclusively, and a move holds a shared claim for its whole batch.
-pub async fn move_node(
+pub fn move_node(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeMoveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, move_node_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, move_node_impl)
 }
 
 /// Plan and apply one batch. Split out of the dispatcher closure so the batch
@@ -737,7 +761,7 @@ async fn move_node_impl(
         async move |internal: Arc<RevisionTreeInternal>, args: LoreRevisionTreeMoveArgs| {
             let call_id = args.batch_id;
             let result = move_batch(internal, args).await;
-            emit_batch_complete(call_id, batch_error_code(&result));
+            emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
     )

@@ -56,6 +56,10 @@ impl MutableStore for CountingStore {
         self.inner.clone().hold_for_command().await
     }
 
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
     async fn load(
         self: Arc<Self>,
         partition: Partition,
@@ -97,8 +101,12 @@ impl MutableStore for CountingStore {
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
-        self.inner.clone().list(partition, key_type).await
+        self.inner
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
     }
 
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
@@ -318,8 +326,8 @@ async fn readdirplus_and_read_directory_per_entry_counts() {
                 );
                 assert_eq!(warm, 0, "READDIRPLUS over known inodes allocates nothing");
 
-                // Once a swap stored a time, a listing asks the store once per file and never
-                // for a directory, which keeps the base time.
+                // Once a swap recorded a time, a listing reads it from the instance's records and
+                // asks the store nothing; a directory keeps the base time.
                 let swapped = path.join("f00000000.txt");
                 fs.recorded_times()
                     .store(&fixture.repository, std::iter::once(&swapped), SWAPPED_TIME)
@@ -349,7 +357,8 @@ async fn readdirplus_and_read_directory_per_entry_counts() {
                     assert_eq!(entry.info.mtime(), expected, "{}", entry.name);
                     listed += 1;
                 }
-                assert_eq!(counting.loads.swap(0, Ordering::Relaxed), listed);
+                assert!(listed > 0);
+                assert_eq!(counting.loads.swap(0, Ordering::Relaxed), 0);
             }),
         )
         .await;

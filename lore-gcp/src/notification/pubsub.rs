@@ -307,6 +307,7 @@ fn describe(event: &notification::event::Event) -> (&'static str, Option<String>
         Event::ResourceUnlocked(_) => ("resource_unlocked", None),
         Event::Other(_) => ("other", None),
         Event::Obliterate(_) => ("obliterate", None),
+        Event::RepositoryRenamed(_) => ("repository_renamed", None),
     }
 }
 

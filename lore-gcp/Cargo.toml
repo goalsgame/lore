@@ -58,7 +58,8 @@ lore-macro = { workspace = true }
 lore-telemetry = { workspace = true }
 
 [dev-dependencies]
-chrono = { workspace = true }
+# The emulator tests' token source: gcloud-sdk's `Token` takes a chrono time.
+chrono = { version = "0.4.42", default-features = false, features = ["alloc", "clock"] }
 # Only for the emulator tests: anonymous credentials, since the Pub/Sub emulator
 # wants none and the client would otherwise reach for Application Default
 # Credentials. default-features = false for the same aws-lc-rs reason as the
@@ -68,7 +69,7 @@ google-cloud-auth = { version = "1.17", default-features = false }
 # `Source`/`Token` types the client takes are the ones this builds.
 gcloud-sdk = { version = "0.28.5", default-features = false }
 rand = { workspace = true }
-tracing-test = { workspace = true }
+tracing-test = "0.2.5"
 uuid = { workspace = true }
 
 [features]

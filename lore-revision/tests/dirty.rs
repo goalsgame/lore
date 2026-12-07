@@ -4179,6 +4179,637 @@ mod tests {
         }
     }
 
+    /// A dirty mark of a tracked file the working tree replaced with a directory a directory-only
+    /// rule names marks the file's removal and nothing the directory holds, which a stage of the
+    /// same path then stages and the commit takes out of the tree: naming the path, or its
+    /// directory, which the walk searches or lists by how many entries it holds.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_dirty_mark_of_a_file_replaced_by_a_directory_a_directory_only_rule_names_marks_its_removal()
+     {
+        use lore_revision::file::dirty::SEARCHED_CHILDREN;
+        for (named, siblings) in [
+            ("src/Intermediate", 0),
+            ("src", 0),
+            ("src", SEARCHED_CHILDREN),
+        ] {
+            in_execution(async move {
+                let committed: Vec<String> = std::iter::once("src/Intermediate".to_string())
+                    .chain((0..siblings).map(|index| format!("src/{index}.txt")))
+                    .collect();
+                let committed: Vec<&str> = committed.iter().map(String::as_str).collect();
+                let (ruled, _, tempdir) = ignoring_repository(&committed, "Intermediate/\n").await;
+                let root = tempdir.to_path_buf();
+                std::fs::remove_file(root.join("src/Intermediate")).expect("Delete failed");
+                std::fs::create_dir_all(root.join("src/Intermediate"))
+                    .expect("Create directory failed");
+                test_file_write(root.join("src/Intermediate/a.txt").as_path(), b"directory");
+                file::dirty::dirty(ruled.clone(), path_arguments(&root, &[named]))
+                    .await
+                    .expect("Dirty failed");
+                let reported = async || -> Vec<(String, bool)> {
+                    status_reported(&ruled, None, false)
+                        .await
+                        .into_iter()
+                        .filter(|(line, _)| line.contains("Intermediate"))
+                        .collect()
+                };
+                assert_eq!(
+                    reported().await,
+                    [("D src/Intermediate".to_string(), false)],
+                    "the dirty mark of {named}, beside {siblings} files, marked other than the \
+                     removal of the file"
+                );
+                stage_paths(&ruled, &root, &[named], false, false).await;
+                assert_eq!(
+                    reported().await,
+                    [("D src/Intermediate".to_string(), true)],
+                    "the stage of {named}, beside {siblings} files, staged other than the \
+                     removal of the file"
+                );
+                commit::commit_boxed(
+                    ruled.clone(),
+                    ruled
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Remove".to_string()),
+                )
+                .await
+                .expect("Commit failed");
+                let revision = next_tree(&ruled).await;
+                let src = revision
+                    .find_node_link(ruled.clone(), "src")
+                    .await
+                    .expect("The revision holds src")
+                    .node;
+                assert!(
+                    children_named(&ruled, &revision, src, "Intermediate")
+                        .await
+                        .is_empty(),
+                    "the commit of {named}, beside {siblings} files, kept src/Intermediate"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A dirty mark of a directory a directory-only rule names, standing where a tracked file was
+    /// before `lore dirty move` moved it away, leaves the move as it is, naming the path or its
+    /// directory: the file is held elsewhere, not replaced.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_dirty_mark_of_an_ignored_directory_where_a_moved_file_stood_keeps_the_move() {
+        for named in ["src/Intermediate", "src"] {
+            in_execution(async move {
+                let (ruled, _, tempdir) =
+                    ignoring_repository(&["src/Intermediate"], "Intermediate/\n").await;
+                let root = tempdir.to_path_buf();
+                let at = |path: &str| root.join(path).to_string_lossy().into_owned();
+                std::fs::rename(root.join("src/Intermediate"), root.join("src/moved"))
+                    .expect("Move failed");
+                file::dirty::dirty_move(ruled.clone(), at("src/Intermediate"), at("src/moved"))
+                    .await
+                    .expect("Dirty move failed");
+                std::fs::create_dir_all(root.join("src/Intermediate"))
+                    .expect("Create directory failed");
+                test_file_write(root.join("src/Intermediate/a.txt").as_path(), b"directory");
+                file::dirty::dirty(ruled.clone(), path_arguments(&root, &[named]))
+                    .await
+                    .expect("Dirty failed");
+                assert!(
+                    next_node(&ruled, "src/moved").await.is_dirty_move(),
+                    "the dirty mark of {named} undid the move"
+                );
+                let reported = status_reported(&ruled, None, false).await;
+                assert!(
+                    reported
+                        .iter()
+                        .all(|(line, _)| line != "D src/Intermediate"),
+                    "the dirty mark of {named} marked the moved file deleted: {reported:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A stage of a tracked file the working tree replaced with a directory a rule naming both
+    /// kinds leaves out stages the file's removal, as the status scans report it: the file is in
+    /// the tree, past the ignore slot. With a scan or after a dirty mark, naming the path or its
+    /// directory.
+    #[tokio::test]
+    async fn a_stage_of_a_file_replaced_by_a_directory_a_rule_naming_both_kinds_stages_its_removal()
+    {
+        for (named, scan) in [
+            ("src/Intermediate", true),
+            ("src", true),
+            ("src/Intermediate", false),
+            ("src", false),
+        ] {
+            in_execution(async move {
+                let (ruled, tempdir) = replaced_intermediate_repository("Intermediate\n").await;
+                if !scan {
+                    file::dirty::dirty(ruled.clone(), path_arguments(&tempdir, &[named]))
+                        .await
+                        .expect("Dirty failed");
+                }
+                stage_paths(&ruled, &tempdir, &[named], scan, false).await;
+                assert_eq!(
+                    status_reported(&ruled, None, false).await,
+                    [("D src/Intermediate".to_string(), true)],
+                    "the stage of {named}, scanning {scan}, staged other than the removal"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A status scan of a directory marked dirty as added and then removed from the working tree
+    /// reports nothing, naming the directory or scanning the whole tree.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_status_of_a_removed_directory_marked_added_reports_nothing() {
+        for paths in [Some(vec![relative_path("fresh")]), None] {
+            in_execution(async move {
+                let (repository, tempdir) = committed_repository("", &[]).await;
+                let root = tempdir.to_path_buf();
+                std::fs::create_dir_all(root.join("fresh/sub")).expect("Create directory failed");
+                test_file_write(root.join("fresh/a.txt").as_path(), b"a");
+                test_file_write(root.join("fresh/sub/b.txt").as_path(), b"b");
+                file::dirty::dirty(repository.clone(), path_arguments(&root, &["fresh"]))
+                    .await
+                    .expect("Dirty failed");
+                std::fs::remove_dir_all(root.join("fresh")).expect("Delete failed");
+                let named = paths.is_some();
+                let reported = status_reported(&repository, paths, true).await;
+                assert!(
+                    reported.is_empty(),
+                    "the status, named {named}, reported the removed directory: {reported:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A dirty mark of a path below a tracked file the working tree replaced with a directory marks
+    /// the type change: the file deleted, a directory beside it added, and the path below added,
+    /// which a stage of the path without a scan then commits as the directory alone.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_dirty_mark_below_a_file_replaced_by_a_directory_marks_the_type_change() {
+        in_execution(async {
+            let (repository, tempdir) = committed_repository("", &["f.txt".to_string()]).await;
+            let root = tempdir.to_path_buf();
+            std::fs::remove_file(root.join("f.txt")).expect("Delete failed");
+            std::fs::create_dir_all(root.join("f.txt/sub")).expect("Create directory failed");
+            test_file_write(root.join("f.txt/sub/new.txt").as_path(), b"new");
+            file::dirty::dirty(
+                repository.clone(),
+                path_arguments(&root, &["f.txt/sub/new.txt"]),
+            )
+            .await
+            .expect("Dirty failed");
+            let tree = next_tree(&repository).await;
+            let mut marked = Vec::new();
+            for node in children_named(&repository, &tree, ROOT_NODE, "f.txt").await {
+                let node = tree
+                    .node(repository.clone(), node)
+                    .await
+                    .expect("Failed to read f.txt");
+                marked.push((node.is_file(), node.is_dirty_delete(), node.is_dirty_add()));
+            }
+            marked.sort_unstable();
+            assert_eq!(
+                marked,
+                [(false, false, true), (true, true, false)],
+                "f.txt is not a directory marked added beside the file marked deleted"
+            );
+            for path in ["f.txt/sub", "f.txt/sub/new.txt"] {
+                assert!(
+                    next_node(&repository, path).await.is_dirty_add(),
+                    "{path} is not marked added"
+                );
+            }
+            stage_paths(&repository, &root, &["f.txt/sub/new.txt"], false, false).await;
+            commit::commit_boxed(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                CommitOptions::new("Replace".to_string()),
+            )
+            .await
+            .expect("Commit failed");
+            let revision = next_tree(&repository).await;
+            assert_eq!(
+                children_named(&repository, &revision, ROOT_NODE, "f.txt")
+                    .await
+                    .len(),
+                1,
+                "the commit holds f.txt twice"
+            );
+            assert!(
+                holds(&repository, &revision, "f.txt/sub/new.txt").await,
+                "the commit left out f.txt/sub/new.txt"
+            );
+        })
+        .await;
+    }
+
+    /// A stage without a scan of a tracked file the working tree replaced with a directory, its
+    /// type change marked dirty, stages the file deleted beside the directory added, naming the
+    /// path, a path below it or the root, and the commit holds the directory alone.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_stage_of_a_marked_type_change_stages_the_file_deleted_beside_the_directory() {
+        for named in ["f.txt", "f.txt/sub/new.txt", "."] {
+            in_execution(async move {
+                let (repository, tempdir) = committed_repository("", &["f.txt".to_string()]).await;
+                let root = tempdir.to_path_buf();
+                std::fs::remove_file(root.join("f.txt")).expect("Delete failed");
+                std::fs::create_dir_all(root.join("f.txt/sub")).expect("Create directory failed");
+                test_file_write(root.join("f.txt/sub/new.txt").as_path(), b"new");
+                file::dirty::dirty(repository.clone(), path_arguments(&root, &["f.txt"]))
+                    .await
+                    .expect("Dirty failed");
+                stage_paths(&repository, &root, &[named], false, false).await;
+                let tree = next_tree(&repository).await;
+                let mut staged = Vec::new();
+                for node in children_named(&repository, &tree, ROOT_NODE, "f.txt").await {
+                    let node = tree
+                        .node(repository.clone(), node)
+                        .await
+                        .expect("Failed to read f.txt");
+                    staged.push((
+                        node.is_file(),
+                        node.is_staged_delete(),
+                        node.is_staged_add(),
+                    ));
+                }
+                staged.sort_unstable();
+                assert_eq!(
+                    staged,
+                    [(false, false, true), (true, true, false)],
+                    "the stage of {named} staged other than the file deleted beside the directory \
+                     added"
+                );
+                commit::commit_boxed(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Replace".to_string()),
+                )
+                .await
+                .expect("Commit failed");
+                let revision = next_tree(&repository).await;
+                let committed = children_named(&repository, &revision, ROOT_NODE, "f.txt").await;
+                assert_eq!(
+                    committed.len(),
+                    1,
+                    "the commit of {named} holds f.txt twice"
+                );
+                assert!(
+                    holds(&repository, &revision, "f.txt/sub/new.txt").await,
+                    "the commit of {named} left out f.txt/sub/new.txt"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A stage without a scan of a file staged as added, or as moved, into a directory staged as
+    /// added, which the working tree then replaced with a directory, its type change marked dirty,
+    /// stages the file deleted beside the directory added, and the commit holds the directory
+    /// alone, also where the directory staged as added was unstaged and the path staged again.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_stage_of_a_marked_type_change_below_a_staged_added_directory_stages_the_file_deleted()
+     {
+        for (moved, unstaged) in [(false, false), (true, false), (false, true), (true, true)] {
+            in_execution(async move {
+                let (repository, tempdir) = committed_repository("", &["a.txt".to_string()]).await;
+                let root = tempdir.to_path_buf();
+                std::fs::create_dir_all(root.join("newdir")).expect("Create directory failed");
+                if moved {
+                    test_file_write(root.join("newdir/keep.txt").as_path(), b"keep");
+                    stage_paths(&repository, &root, &["newdir/keep.txt"], false, false).await;
+                    std::fs::rename(root.join("a.txt"), root.join("newdir/x"))
+                        .expect("Move failed");
+                    file::stage::stage_move(
+                        repository.clone(),
+                        repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        root.join("a.txt").to_string_lossy().into_owned(),
+                        root.join("newdir/x").to_string_lossy().into_owned(),
+                        StageOptions::default(),
+                    )
+                    .await
+                    .expect("Stage of the move failed");
+                } else {
+                    test_file_write(root.join("newdir/x").as_path(), b"file");
+                    stage_paths(&repository, &root, &["newdir/x"], false, false).await;
+                }
+                std::fs::remove_file(root.join("newdir/x")).expect("Delete failed");
+                std::fs::create_dir_all(root.join("newdir/x")).expect("Create directory failed");
+                test_file_write(root.join("newdir/x/f.txt").as_path(), b"new");
+                file::dirty::dirty(repository.clone(), path_arguments(&root, &["newdir/x"]))
+                    .await
+                    .expect("Dirty failed");
+                stage_paths(&repository, &root, &["newdir/x"], false, false).await;
+
+                let tree = next_tree(&repository).await;
+                let newdir = tree
+                    .find_node_link(repository.clone(), "newdir")
+                    .await
+                    .expect("The tree holds newdir")
+                    .node;
+                let mut staged = Vec::new();
+                for node in children_named(&repository, &tree, newdir, "x").await {
+                    let node = tree
+                        .node(repository.clone(), node)
+                        .await
+                        .expect("Failed to read x");
+                    staged.push((
+                        node.is_file(),
+                        node.is_staged_delete(),
+                        node.is_staged_add(),
+                    ));
+                }
+                staged.sort_unstable();
+                assert_eq!(
+                    staged,
+                    [(false, false, true), (true, true, false)],
+                    "the stage, moved {moved}, staged other than the file deleted beside the \
+                     directory added"
+                );
+                if unstaged {
+                    file::unstage::unstage(
+                        repository.clone(),
+                        repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        path_arguments(&root, &["newdir"]),
+                        file::unstage::UnstageOptions::default(),
+                    )
+                    .await
+                    .expect("Unstage failed");
+                    stage_paths(&repository, &root, &["newdir/x"], false, false).await;
+                }
+                commit::commit_boxed(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Replace".to_string()),
+                )
+                .await
+                .expect("Commit failed");
+                let revision = next_tree(&repository).await;
+                let newdir = revision
+                    .find_node_link(repository.clone(), "newdir")
+                    .await
+                    .expect("The revision holds newdir")
+                    .node;
+                assert_eq!(
+                    children_named(&repository, &revision, newdir, "x")
+                        .await
+                        .len(),
+                    1,
+                    "the commit, moved {moved}, unstaged {unstaged}, holds newdir/x other than once"
+                );
+                assert!(
+                    holds(&repository, &revision, "newdir/x/f.txt").await,
+                    "the commit, moved {moved}, unstaged {unstaged}, left out newdir/x/f.txt"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A stage without a scan of a directory staged as added into a directory staged as added,
+    /// which the working tree then replaced with a file, its type change marked dirty, commits the
+    /// file alone, also where the directory staged as added above it was unstaged and the path
+    /// staged again.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_stage_of_a_marked_type_change_to_a_file_below_a_staged_added_directory_commits_the_file()
+     {
+        for unstaged in [false, true] {
+            in_execution(async move {
+                let (repository, tempdir) = committed_repository("", &[]).await;
+                let root = tempdir.to_path_buf();
+                std::fs::create_dir_all(root.join("newdir/x")).expect("Create directory failed");
+                test_file_write(root.join("newdir/x/y.txt").as_path(), b"y");
+                stage_paths(&repository, &root, &["newdir/x/y.txt"], false, false).await;
+                std::fs::remove_dir_all(root.join("newdir/x")).expect("Delete failed");
+                test_file_write(root.join("newdir/x").as_path(), b"file");
+                file::dirty::dirty(repository.clone(), path_arguments(&root, &["newdir/x"]))
+                    .await
+                    .expect("Dirty failed");
+                stage_paths(&repository, &root, &["newdir/x"], false, false).await;
+                if unstaged {
+                    file::unstage::unstage(
+                        repository.clone(),
+                        repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        path_arguments(&root, &["newdir"]),
+                        file::unstage::UnstageOptions::default(),
+                    )
+                    .await
+                    .expect("Unstage failed");
+                    stage_paths(&repository, &root, &["newdir/x"], false, false).await;
+                }
+                commit::commit_boxed(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Replace".to_string()),
+                )
+                .await
+                .expect("Commit failed");
+                let revision = next_tree(&repository).await;
+                let newdir = revision
+                    .find_node_link(repository.clone(), "newdir")
+                    .await
+                    .expect("The revision holds newdir")
+                    .node;
+                assert_eq!(
+                    children_named(&repository, &revision, newdir, "x")
+                        .await
+                        .len(),
+                    1,
+                    "the commit, unstaged {unstaged}, holds newdir/x other than once"
+                );
+                assert!(
+                    next_node(&repository, "newdir/x").await.is_file(),
+                    "the commit, unstaged {unstaged}, holds newdir/x as other than the file"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A stage without a scan of a tracked directory the working tree replaced with a file, its
+    /// type change marked dirty, stages the directory deleted beside the file added, naming the
+    /// path or the root, and the commit holds the file alone.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_stage_of_a_marked_type_change_stages_the_directory_deleted_beside_the_file() {
+        for named in ["d", "."] {
+            in_execution(async move {
+                let (repository, tempdir) =
+                    committed_repository("", &["d/x.txt".to_string()]).await;
+                let root = tempdir.to_path_buf();
+                std::fs::remove_dir_all(root.join("d")).expect("Delete failed");
+                test_file_write(root.join("d").as_path(), b"file");
+                file::dirty::dirty(repository.clone(), path_arguments(&root, &["d"]))
+                    .await
+                    .expect("Dirty failed");
+                stage_paths(&repository, &root, &[named], false, false).await;
+                let tree = next_tree(&repository).await;
+                let mut staged = Vec::new();
+                for node in children_named(&repository, &tree, ROOT_NODE, "d").await {
+                    let node = tree
+                        .node(repository.clone(), node)
+                        .await
+                        .expect("Failed to read d");
+                    staged.push((
+                        node.is_file(),
+                        node.is_staged_delete(),
+                        node.is_staged_add(),
+                    ));
+                }
+                staged.sort_unstable();
+                assert_eq!(
+                    staged,
+                    [(false, true, false), (true, false, true)],
+                    "the stage of {named} staged other than the directory deleted beside the file \
+                     added"
+                );
+                commit::commit_boxed(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Replace".to_string()),
+                )
+                .await
+                .expect("Commit failed");
+                let revision = next_tree(&repository).await;
+                let committed = children_named(&repository, &revision, ROOT_NODE, "d").await;
+                assert_eq!(committed.len(), 1, "the commit of {named} holds d twice");
+                assert!(
+                    next_node(&repository, "d").await.is_file(),
+                    "the commit of {named} holds no file d"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A status of a type change marked dirty, and then staged, reports the node the working tree
+    /// replaced deleted, a directory as one change as for any directory removed, and the node
+    /// replacing it added, a file replaced by a directory and a directory replaced by a file.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_status_of_a_marked_type_change_reports_the_deletion_and_the_add() {
+        in_execution(async {
+            let files = ["f.txt".to_string(), "d/x.txt".to_string()];
+            let (repository, tempdir) = committed_repository("", &files).await;
+            let root = tempdir.to_path_buf();
+            std::fs::remove_file(root.join("f.txt")).expect("Delete failed");
+            std::fs::create_dir_all(root.join("f.txt/sub")).expect("Create directory failed");
+            test_file_write(root.join("f.txt/sub/new.txt").as_path(), b"new");
+            std::fs::remove_dir_all(root.join("d")).expect("Delete failed");
+            test_file_write(root.join("d").as_path(), b"file");
+            file::dirty::dirty(repository.clone(), path_arguments(&root, &["f.txt", "d"]))
+                .await
+                .expect("Dirty failed");
+            let expected = |staged: bool| -> Vec<(String, bool)> {
+                [
+                    "A d",
+                    "A f.txt/",
+                    "A f.txt/sub/",
+                    "A f.txt/sub/new.txt",
+                    "D d/",
+                    "D f.txt",
+                ]
+                .iter()
+                .map(|line| (line.to_string(), staged))
+                .collect()
+            };
+            assert_eq!(
+                status_reported(&repository, None, false).await,
+                expected(false),
+                "the status of the marks"
+            );
+            stage_paths(&repository, &root, &["."], false, false).await;
+            assert_eq!(
+                status_reported(&repository, None, false).await,
+                expected(true),
+                "the status of the stage"
+            );
+        })
+        .await;
+    }
+
+    /// A stage of a removed directory, its removal marked dirty or found by a scan, stages the
+    /// directory deleted whole, and the commit takes it out of the tree.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_stage_of_a_removed_directory_marked_dirty_stages_it_deleted() {
+        for scan in [true, false] {
+            in_execution(async move {
+                let files: Vec<String> = ["dir/a.txt", "dir/b.txt", "dir/sub/c.txt", "keep.txt"]
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect();
+                let (repository, tempdir) = committed_repository("", &files).await;
+                let root = tempdir.to_path_buf();
+                std::fs::remove_dir_all(root.join("dir")).expect("Delete failed");
+                if !scan {
+                    file::dirty::dirty(repository.clone(), path_arguments(&root, &["dir"]))
+                        .await
+                        .expect("Dirty failed");
+                }
+                stage_paths(&repository, &root, &["dir"], scan, false).await;
+                assert_eq!(
+                    status_reported(&repository, None, false).await,
+                    [("D dir/".to_string(), true)],
+                    "the stage, scanning {scan}, staged other than the deletion of dir"
+                );
+                commit::commit_boxed(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Remove".to_string()),
+                )
+                .await
+                .expect("Commit failed");
+                let tree = next_tree(&repository).await;
+                assert!(
+                    !holds(&repository, &tree, "dir").await,
+                    "the commit of the stage, scanning {scan}, kept dir"
+                );
+            })
+            .await;
+        }
+    }
+
     /// A diff between a revision holding the file `src/Intermediate` and one holding a directory
     /// there asks about each side as what it holds: `Intermediate/` leaves out the directory and
     /// reports the file's removal, and `Intermediate` with `!Intermediate/` leaves out the file
@@ -5444,6 +6075,7 @@ mod tests {
             "feature".to_string(),
             None,
             String::new(),
+            None,
             false,
         )
         .await
@@ -5631,20 +6263,24 @@ mod tests {
             .await
             .expect("Deserialize failed");
         let link = state.find_node_link(repository.clone(), path).await.ok();
-        let change = match link.as_ref().map(|link| link.node).or(held) {
-            Some(node) => state
-                .node_delta(repository.clone(), node)
+        let delta = match (link.as_ref(), held) {
+            (Some(link), _) => state
+                .node_change(repository.clone(), link.node)
                 .await
-                .expect("The delta reads")
-                .map(|delta| {
-                    (
-                        action_letter(delta.action),
-                        lore_revision::change::Flags::from_bits_retain(delta.flags)
-                            .contains(lore_revision::change::Flags::Merge),
-                    )
-                }),
-            None => None,
+                .expect("The delta reads"),
+            (None, Some(node)) => state
+                .node_deletion(repository.clone(), node)
+                .await
+                .expect("The delta reads"),
+            (None, None) => None,
         };
+        let change = delta.map(|delta| {
+            (
+                action_letter(delta.action),
+                lore_revision::change::Flags::from_bits_retain(delta.flags)
+                    .contains(lore_revision::change::Flags::Merge),
+            )
+        });
         let file = match link {
             Some(link) => Some((
                 String::from_utf8_lossy(&committed_content(repository, revision, path).await)
@@ -6324,13 +6960,14 @@ mod tests {
     }
 
     /// What the merge commit of a case of the merge table holds at its path, as the rulings on
-    /// merges past the view have it, or `None` for a case a gap filed apart leaves open.
+    /// merges past the view have it.
     ///
     /// An unstage that reaches the path, a forced one or one in view, takes the current
     /// revision's file back, and a commit leaves out a move it leaves unstaged, so the path a move
     /// took the file to holds nothing. A forced stage takes the working tree's file, and so does a stage
     /// in view. Without either, a commit takes the merge's change, read from the working tree in
-    /// view, where the user's edit of a merged file counts, and from the staged node past it.
+    /// view, where the user's edit of a merged file counts, and from the staged node past it. A
+    /// dirty mark leaves the merge's staged deletion as it is.
     fn table_expected(
         case: &TableMerge,
         change: TableChange,
@@ -6338,17 +6975,11 @@ mod tests {
         action: TableAction,
         unstage: TableUnstage,
         forced: bool,
-    ) -> Option<MergeCommitted> {
+    ) -> MergeCommitted {
         let unstaged = unstage != TableUnstage::None && (forced || in_view);
         let deletes = matches!(change, TableChange::Delete | TableChange::DeleteDirectory);
-        // A dirty mark over a staged delete replaces it with a modify.
-        if !unstaged && deletes && action == TableAction::DirtyMark {
-            return None;
-        }
         if unstaged {
-            return Some(MergeCommitted::unchanged(
-                case.current.filter(|_| case.source.is_none()),
-            ));
+            return MergeCommitted::unchanged(case.current.filter(|_| case.source.is_none()));
         }
         let merged = change != TableChange::None;
         let staged = match action {
@@ -6358,6 +6989,7 @@ mod tests {
         };
         let file = match action {
             TableAction::DirtyMark | TableAction::StagePlain if !merged && !staged => case.current,
+            TableAction::DirtyMark if deletes => None,
             TableAction::DirtyMark if in_view => Some(TABLE_EDIT),
             TableAction::Nothing | TableAction::StageSame | TableAction::DirtyMark => case.merged,
             TableAction::StagePlain if !in_view => case.merged,
@@ -6379,7 +7011,7 @@ mod tests {
         };
         let mut expected = MergeCommitted::unchanged(file);
         expected.change = changed;
-        Some(expected)
+        expected
     }
 
     /// A plain unstage of the tree leaves a merge's change past the view staged, and the
@@ -6491,11 +7123,14 @@ mod tests {
     /// actions a user can take there before the merge commit, each without an unstage and with a
     /// plain and a forced unstage of the path, of its directory and of the tree. The merge commit
     /// succeeds. Short of what [`table_left_out`] leaves out, it holds at the path what
-    /// [`table_expected`] says, where that says anything, and records the change's action there,
+    /// [`table_expected`] says, and records the change's action there,
     /// and its tree holds no node that keeps a staged or dirty mark, no file with a zero hash and
     /// a nonzero size, no directory whose address is not its children's rehash, and no file at the
     /// path a move took it from, where no unstage reached the move.
-    #[tokio::test]
+    ///
+    /// The cases run on a multi-threaded runtime, so that they run in parallel rather than one
+    /// core taking them in turn.
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_commit_holds_what_the_user_made_of_the_merge() {
         let changes = [
             TableChange::None,
@@ -6547,10 +7182,9 @@ mod tests {
                                 let _permit = running.acquire().await.expect("A permit");
                                 let (case, committed, mut faults) =
                                     table_case(change, in_view, action, unstage, forced).await;
-                                if let Some(expected) =
-                                    table_expected(&case, change, in_view, action, unstage, forced)
-                                    && committed != expected
-                                {
+                                let expected =
+                                    table_expected(&case, change, in_view, action, unstage, forced);
+                                if committed != expected {
                                     faults.push(format!("holds {committed:?}, not {expected:?}"));
                                 }
                                 faults
@@ -6569,6 +7203,372 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The copies a conflicted merge leaves beside `path` in the working tree.
+    fn merge_copies(path: &str) -> [String; 3] {
+        lore_revision::repository::MERGE_ARTIFACT_SUFFIXES.map(|suffix| format!("{path}{suffix}"))
+    }
+
+    /// Whether the staged state of `repository` holds a node at `path` staged for anything but a
+    /// delete.
+    async fn staged_holds(
+        repository: &Arc<lore_revision::repository::RepositoryContext>,
+        path: &str,
+    ) -> bool {
+        let Some(staged) = lore_revision::instance::load_staged_revision(repository)
+            .await
+            .expect("Load staged anchor failed")
+        else {
+            return false;
+        };
+        State::deserialize(repository.clone(), staged)
+            .await
+            .expect("Deserialize failed")
+            .find_node(repository.clone(), path)
+            .await
+            .map_or_else(
+                |err| {
+                    assert!(err.is_node_not_found(), "reading {path} failed: {err}");
+                    false
+                },
+                |node| node.is_staged() && !node.is_staged_delete(),
+            )
+    }
+
+    /// Checks that neither the current revision of `repository` nor its working tree below `root`
+    /// holds a copy a conflicted merge left beside `path`.
+    async fn assert_no_merge_copies(
+        repository: &Arc<lore_revision::repository::RepositoryContext>,
+        root: &std::path::Path,
+        path: &str,
+    ) {
+        let (current, _) = lore_revision::instance::load_current_anchor_boxed(repository)
+            .await
+            .expect("Anchor load failed");
+        let revision = State::deserialize(repository.clone(), current)
+            .await
+            .expect("Deserialize failed");
+        for copy in merge_copies(path) {
+            assert!(
+                revision
+                    .find_node(repository.clone(), &copy)
+                    .await
+                    .is_err_and(|err| err.is_node_not_found()),
+                "the commit holds {copy}"
+            );
+            assert!(!root.join(&copy).exists(), "the working tree holds {copy}");
+        }
+    }
+
+    /// A forced stage of the tree over a conflicted merge in view, resolved, stages none of the
+    /// copies the merge left beside the file. The merge commit succeeds, holds none of them, and
+    /// removes them from the working tree, which then holds what the revision holds.
+    #[tokio::test]
+    async fn a_forced_stage_of_the_tree_stages_none_of_a_conflicted_merges_copies() {
+        for change in [TableChange::ModifyConflict, TableChange::AddAddTheirs] {
+            in_execution(async move {
+                let case = table_merge(change, true).await;
+                let root = case.tempdir.to_path_buf();
+                for copy in merge_copies(&case.path) {
+                    assert!(
+                        root.join(&copy).is_file(),
+                        "{change:?}: the merge leaves {copy}"
+                    );
+                }
+                stage_paths(&case.repository, &root, &["."], true, true).await;
+                for copy in merge_copies(&case.path) {
+                    assert!(
+                        !staged_holds(&case.repository, &copy).await,
+                        "{change:?}: {copy} is staged"
+                    );
+                }
+                commit_merge(&case.repository, &case.path).await;
+                assert_no_merge_copies(&case.repository, &root, &case.path).await;
+                assert_eq!(
+                    status_reported(&case.repository, None, true).await,
+                    Vec::<(String, bool)>::new(),
+                    "{change:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A forced stage of the tree over a merge in view that conflicts on a file the main branch
+    /// deleted and the feature branch modified, resolved by keeping the deletion, stages none of
+    /// the copies the merge left beside the deleted file. The merge commit succeeds and removes
+    /// them.
+    #[tokio::test]
+    async fn a_forced_stage_stages_no_merge_copy_beside_a_file_a_resolved_conflict_deletes() {
+        in_execution(async {
+            let path = "Game/Saved/Config/a.ini";
+            let (repository, tempdir) = merge_in_progress(
+                vec![vec![TreeEdit::Write(path.to_string(), b"theirs")]],
+                vec![TreeEdit::Remove(path.to_string())],
+            )
+            .await;
+            let root = tempdir.to_path_buf();
+            let left: Vec<String> = merge_copies(path)
+                .into_iter()
+                .filter(|copy| root.join(copy).is_file())
+                .collect();
+            assert!(!left.is_empty(), "the merge leaves no copy beside {path}");
+            assert!(
+                !root.join(path).exists(),
+                "the merge keeps the deletion of {path}"
+            );
+            lore_revision::branch::merge::merge_resolve(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                path_arguments(&root, &[path]),
+                lore_revision::branch::merge::MergeType::BranchMerge,
+            )
+            .await
+            .expect("Resolve failed");
+            stage_paths(&repository, &root, &["."], true, true).await;
+            for copy in &left {
+                assert!(!staged_holds(&repository, copy).await, "{copy} is staged");
+            }
+            commit_merge(&repository, path).await;
+            assert_no_merge_copies(&repository, &root, path).await;
+        })
+        .await;
+    }
+
+    /// A stage that scans without force takes an edit of a committed file whose name ends in a
+    /// merge copy suffix, where no merge conflict is staged at the file beside it: the file is
+    /// tracked, so the built-in ignore rules have no say over it.
+    #[tokio::test]
+    async fn a_scanning_stage_takes_an_edit_of_a_committed_file_named_like_a_merge_copy() {
+        in_execution(async {
+            let names = merge_copies("notes.txt");
+            let (repository, tempdir) = committed_repository("", &[]).await;
+            let root = tempdir.to_path_buf();
+            for name in &names {
+                write_working_file(&root, name, b"committed");
+            }
+            stage_paths(&repository, &root, &["."], true, true).await;
+            commit::commit_boxed(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                CommitOptions::new(String::new()),
+            )
+            .await
+            .expect("Commit failed");
+            for name in &names {
+                write_working_file(&root, name, b"edited");
+            }
+            stage_paths(&repository, &root, &["."], true, false).await;
+            for name in &names {
+                assert!(
+                    staged_holds(&repository, name).await,
+                    "the edit of {name} is not staged"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A forced stage of the tree over a conflicted merge in view walks a directory named like a
+    /// copy the merge leaves beside the conflicted file, and stages what it holds: the rule that
+    /// leaves the merge's copies out holds for files only. The merge commit holds the directory.
+    #[tokio::test]
+    async fn a_forced_stage_takes_a_directory_named_like_a_merge_copy_beside_a_conflict() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            let directory = format!("{}{}", case.path, lore_revision::repository::BASE_SUFFIX);
+            let inner = format!("{directory}/inner.txt");
+            // Test fixture writes; not subject to repository write-token discipline.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::remove_file(root.join(&directory)).expect("Removing the copy failed");
+            write_working_file(&root, &inner, b"the user's");
+            stage_paths(&case.repository, &root, &["."], true, true).await;
+            assert!(
+                staged_holds(&case.repository, &inner).await,
+                "{inner} is not staged"
+            );
+            commit_merge(&case.repository, &case.path).await;
+            let (current, _) = lore_revision::instance::load_current_anchor_boxed(&case.repository)
+                .await
+                .expect("Anchor load failed");
+            assert_eq!(
+                committed_content(&case.repository, current, &inner).await,
+                b"the user's"
+            );
+        })
+        .await;
+    }
+
+    /// While a merge conflict is staged at a file, a forced stage of a move of another file onto
+    /// the name of a copy the merge leaves beside it is refused as invalid, and stages nothing at
+    /// that name.
+    #[tokio::test]
+    async fn a_forced_stage_move_onto_a_merge_copy_name_is_refused_while_its_conflict_is_staged() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            let moved = format!("{}/moved.txt", case.directory);
+            let copy = format!("{}{}", case.path, lore_revision::repository::MINE_SUFFIX);
+            write_working_file(&root, &moved, b"moved");
+            stage_paths(&case.repository, &root, &[&moved], false, true).await;
+            // Test fixture writes; not subject to repository write-token discipline.
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::fs::remove_file(root.join(&copy)).expect("Removing the copy failed");
+                std::fs::rename(root.join(&moved), root.join(&copy)).expect("Move failed");
+            }
+            let refused = LORE_CONTEXT
+                .scope(
+                    forced_execution(),
+                    file::stage::stage_move(
+                        case.repository.clone(),
+                        case.repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        root.join(&moved).to_string_lossy().into_owned(),
+                        root.join(&copy).to_string_lossy().into_owned(),
+                        StageOptions::default(),
+                    ),
+                )
+                .await
+                .expect_err("A move onto the copy's name is refused");
+            assert!(refused.is_invalid_arguments(), "{refused:?}");
+            assert!(
+                !staged_holds(&case.repository, &copy).await,
+                "{copy} is staged"
+            );
+        })
+        .await;
+    }
+
+    /// While a merge conflict is staged at a file, a forced stage naming a copy the merge left
+    /// beside it leaves the copy unstaged, and so does a stage of its directory after a forced
+    /// dirty mark of the copy. The merge commit then succeeds and removes the copies.
+    #[tokio::test]
+    async fn a_stage_leaves_a_merge_copy_unstaged_while_its_merge_conflict_is_staged() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            for copy in merge_copies(&case.path) {
+                stage_paths(&case.repository, &root, &[&copy], false, true).await;
+                assert!(
+                    !staged_holds(&case.repository, &copy).await,
+                    "a forced stage of {copy} stages it"
+                );
+                LORE_CONTEXT
+                    .scope(
+                        forced_execution(),
+                        file::dirty::dirty(
+                            case.repository.clone(),
+                            path_arguments(&root, &[&copy]),
+                        ),
+                    )
+                    .await
+                    .expect("Forced dirty failed");
+                stage_paths(&case.repository, &root, &[&case.directory], false, false).await;
+                assert!(
+                    !staged_holds(&case.repository, &copy).await,
+                    "a stage of the directory stages {copy} marked dirty"
+                );
+            }
+            commit_merge(&case.repository, &case.path).await;
+            assert_no_merge_copies(&case.repository, &root, &case.path).await;
+        })
+        .await;
+    }
+
+    /// Where no merge conflict is staged at the file beside it, a file whose name ends in a merge
+    /// copy suffix is an ordinary file, which a forced stage takes, scanning the tree or naming
+    /// the file, whether the file beside it is committed or absent. So is a file named by a suffix
+    /// alone.
+    #[tokio::test]
+    async fn a_forced_stage_takes_a_file_named_like_a_merge_copy_with_no_merge_conflict_beside_it()
+    {
+        for scan in [true, false] {
+            in_execution(async move {
+                let (repository, tempdir) =
+                    committed_repository("", &["notes.txt".to_string()]).await;
+                let root = tempdir.to_path_buf();
+                let mut names: Vec<String> = merge_copies("notes.txt")
+                    .into_iter()
+                    .chain(merge_copies("absent.txt"))
+                    .collect();
+                names
+                    .extend(lore_revision::repository::MERGE_ARTIFACT_SUFFIXES.map(str::to_string));
+                for name in &names {
+                    write_working_file(&root, name, b"ordinary");
+                }
+                let named: Vec<&str> = if scan {
+                    vec!["."]
+                } else {
+                    names.iter().map(String::as_str).collect()
+                };
+                stage_paths(&repository, &root, &named, scan, true).await;
+                for name in &names {
+                    assert!(
+                        staged_holds(&repository, name).await,
+                        "scan {scan}: {name} is not staged"
+                    );
+                }
+            })
+            .await;
+        }
+    }
+
+    /// A commit after a forced stage of the tree over a conflicted merge in view, resolved, reads
+    /// no copy the merge left beside the file. Each file the commit has found in the working tree
+    /// is held from being read until no such copy is left there, so that a commit reading one
+    /// would find it gone. The commit succeeds and holds none of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_over_a_conflicted_merge_reads_no_merge_copy_it_removes() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            stage_paths(&case.repository, &root, &["."], true, true).await;
+            let copy = merge_copies(&case.path);
+            let (reached, mut steps) = tokio::sync::mpsc::unbounded_channel();
+            let _held = lore_revision::test_util::hold_commit_reads(case.repository.id, reached);
+            let repository = case.repository.clone();
+            let mut commit = lore_base::lore_spawn!(async move {
+                commit::commit_boxed(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Merge".to_string()),
+                )
+                .await
+            });
+            let committed = loop {
+                let step = tokio::select! {
+                    committed = &mut commit => break committed.expect("The commit task failed"),
+                    step = steps.recv() => step,
+                };
+                let Some((lore_revision::test_util::CommitStep::FileFound(path), answer)) = step
+                else {
+                    continue;
+                };
+                if copy.iter().any(|file| file == path.as_str()) {
+                    let removed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while root.join(path.as_str()).exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await;
+                    assert!(removed.is_ok(), "{path} is left in the working tree");
+                }
+                let _ = answer.send(());
+            };
+            committed.expect("Commit failed");
+            assert_no_merge_copies(&case.repository, &root, &case.path).await;
+        })
+        .await;
     }
 
     /// Rebasing the staged state, as a sync or a branch switch does, carries a dirty mark on a
@@ -6634,11 +7634,123 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// What a directory holds before `lore dirty move` moves it from `d` to `e`.
+    #[derive(Clone, Copy, Debug)]
+    enum MovedDirectory {
+        Empty,
+        OnlyDirectories,
+        AFile,
+    }
+
+    impl MovedDirectory {
+        const ALL: [Self; 3] = [Self::Empty, Self::OnlyDirectories, Self::AFile];
+
+        /// A committed repository holding `Top.txt` and `d` holding what `self` names, which the
+        /// working tree holds moved to `e`, the move marked with `lore dirty move`.
+        #[allow(clippy::disallowed_methods)] // A test fixture in its own temporary directory.
+        async fn dirty_moved(
+            self,
+        ) -> (
+            Arc<lore_revision::repository::RepositoryContext>,
+            lore_base::test_util::TempDir,
+        ) {
+            let (repository, tempdir) = committed_repository("", &["Top.txt".to_string()]).await;
+            let root = tempdir.to_path_buf();
+            std::fs::create_dir_all(root.join("d")).expect("Create directory failed");
+            match self {
+                Self::Empty => {}
+                Self::OnlyDirectories => {
+                    for below in ["d/Sub", "d/Other"] {
+                        std::fs::create_dir_all(root.join(below)).expect("Create directory failed");
+                    }
+                }
+                Self::AFile => test_file_write(root.join("d/k.txt").as_path(), b"k"),
+            }
+            stage_paths(&repository, &root, &["."], true, false).await;
+            commit::commit_boxed(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                CommitOptions::new("Directory".to_string()),
+            )
+            .await
+            .expect("Commit failed");
+            std::fs::rename(root.join("d"), root.join("e")).expect("Move failed");
+            let at = |path: &str| root.join(path).to_string_lossy().into_owned();
+            file::dirty::dirty_move(repository.clone(), at("d"), at("e"))
+                .await
+                .expect("Dirty move failed");
+            (repository, tempdir)
+        }
+
+        /// What a status reports of the move before a stage: the directory and each node that
+        /// moves with it, none staged.
+        fn reported(self) -> Vec<(String, bool)> {
+            let below: &[&str] = match self {
+                Self::Empty => &[],
+                Self::OnlyDirectories => &["V d/Other -> e/Other/", "V d/Sub -> e/Sub/"],
+                Self::AFile => &["V d/k.txt -> e/k.txt"],
+            };
+            std::iter::once("V d -> e/")
+                .chain(below.iter().copied())
+                .map(|entry| (entry.to_string(), false))
+                .collect()
+        }
+    }
+
+    /// A status of a directory `lore dirty move` moved, empty, holding only directories or holding
+    /// a file, reports the directory as moved from its committed path, with each directory below
+    /// it that moves with it, as it reports each file below it, with or without a scan.
+    #[tokio::test]
+    async fn a_status_reports_a_dirty_moved_directory_as_a_move() {
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
+                for moved in MovedDirectory::ALL {
+                    let (repository, _tempdir) = moved.dirty_moved().await;
+                    for scan in [false, true] {
+                        assert_eq!(
+                            status_reported(&repository, None, scan).await,
+                            moved.reported(),
+                            "{moved:?}, scan {scan}"
+                        );
+                    }
+                }
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A status after a stage of the whole tree reports a directory `lore dirty move` moved, empty,
+    /// holding only directories or holding a file, as a staged move, which stands for what moves
+    /// with it, as a status reports a directory's move `lore stage move` staged.
+    #[tokio::test]
+    async fn a_status_reports_a_staged_dirty_moved_directory_as_a_staged_move() {
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
+                for moved in MovedDirectory::ALL {
+                    let (repository, tempdir) = moved.dirty_moved().await;
+                    stage_paths(&repository, &tempdir, &["."], false, false).await;
+                    for scan in [false, true] {
+                        assert_eq!(
+                            status_reported(&repository, None, scan).await,
+                            [("V d -> e/".to_string(), true)],
+                            "{moved:?}, scan {scan}"
+                        );
+                    }
+                }
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
     /// A dirty copy into a directory the ignore file names marks a new node, which the tree does
     /// not track, so an ordinary status leaves it out and an ordinary stage stages nothing of it,
     /// where a copy into a directory no rule names is reported and staged. A dirty move there keeps
-    /// the committed node it moves, which the tree tracks wherever it moves, so it is reported as a
-    /// move into a directory no rule names is.
+    /// the committed node it moves, which the tree tracks wherever it moves, so it is reported and
+    /// staged as a move into a directory no rule names is.
     #[tokio::test]
     async fn a_dirty_copy_into_an_ignored_directory_stays_ignored_and_a_dirty_move_does_not() {
         #[allow(clippy::disallowed_methods)]
@@ -6677,15 +7789,12 @@ mod tests {
                 file::dirty::dirty_move(ruled.clone(), at("other.txt"), at("plain/other.txt"))
                     .await
                     .expect("Dirty move failed");
-                let moves = [
-                    ("V moved.txt -> bin/moved.txt".to_string(), false),
-                    ("V other.txt -> plain/other.txt".to_string(), false),
-                ];
-                let copy = |staged: bool| ("A plain/copy.txt".to_string(), staged);
                 let reported = |staged: bool| {
-                    std::iter::once(copy(staged))
-                        .chain(moves.iter().cloned())
-                        .collect::<Vec<_>>()
+                    vec![
+                        ("A plain/copy.txt".to_string(), staged),
+                        ("V moved.txt -> bin/moved.txt".to_string(), staged),
+                        ("V other.txt -> plain/other.txt".to_string(), staged),
+                    ]
                 };
                 assert_eq!(
                     status_reported(&ruled, None, false).await,
@@ -6801,6 +7910,71 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// A dirty mark of a tracked directory the ignore file names marks the tracked files below it,
+    /// at two depths, and not the untracked file beside them, and a stage of the directory then
+    /// stages those the working tree changed: the directory searched or listed by how many entries
+    /// it holds.
+    #[tokio::test]
+    // Test fixture writes; not subject to repository write-token discipline.
+    #[allow(clippy::disallowed_methods)]
+    async fn a_dirty_mark_and_a_stage_of_a_directory_the_ignore_file_names_take_what_the_tree_tracks()
+     {
+        use lore_revision::file::dirty::SEARCHED_CHILDREN;
+        for siblings in [0, SEARCHED_CHILDREN] {
+            in_execution(async move {
+                let unchanged: Vec<String> = (0..siblings)
+                    .map(|index| format!("bin/{index}.txt"))
+                    .collect();
+                let changed = ["bin/edit.txt", "bin/sub/deep.txt"];
+                let committed: Vec<&str> = changed
+                    .into_iter()
+                    .chain(unchanged.iter().map(String::as_str))
+                    .collect();
+                let (ruled, _, tempdir) = ignoring_repository(&committed, "bin/\n").await;
+                let root = tempdir.to_path_buf();
+                for path in changed {
+                    test_file_write(root.join(path).as_path(), b"edited");
+                }
+                test_file_write(root.join("bin/new.txt").as_path(), b"new");
+                let reported = async || {
+                    let mut reported = status_reported(&ruled, None, false).await;
+                    reported.sort();
+                    reported
+                };
+                file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin"]))
+                    .await
+                    .expect("Dirty failed");
+                let mut marked: Vec<(String, bool)> = committed
+                    .iter()
+                    .map(|path| (format!("M {path}"), false))
+                    .collect();
+                marked.sort();
+                assert_eq!(
+                    reported().await,
+                    marked,
+                    "the dirty mark of bin, beside {siblings} files, marked other than what the \
+                     tree tracks below it"
+                );
+                stage_paths(&ruled, &root, &["bin"], false, false).await;
+                let staged: Vec<(String, bool)> = reported()
+                    .await
+                    .into_iter()
+                    .filter(|(_, staged)| *staged)
+                    .collect();
+                assert_eq!(
+                    staged,
+                    [
+                        ("M bin/edit.txt".to_string(), true),
+                        ("M bin/sub/deep.txt".to_string(), true)
+                    ],
+                    "the stage of bin, beside {siblings} files, staged other than the tracked \
+                     files the working tree changed"
+                );
+            })
+            .await;
+        }
+    }
+
     /// Status lists a forced add of a file an ignore rule matches, and staged moves into and out
     /// of a directory one names.
     #[tokio::test]
@@ -6905,6 +8079,7 @@ mod tests {
                     "feature".to_string(),
                     None,
                     String::new(),
+                    None,
                     false,
                 )
                 .await

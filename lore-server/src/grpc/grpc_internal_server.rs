@@ -13,7 +13,6 @@ use lore_proto::lock::forwarded_lock_service_server::ForwardedLockServiceServer;
 use lore_proto::lore::repository::v1::forwarded_repository_service_server::ForwardedRepositoryServiceServer;
 use lore_proto::lore::revision::v1::forwarded_revision_service_server::ForwardedRevisionServiceServer;
 use lore_proto::rpc::replication_service_server::ReplicationServiceServer;
-use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lock::LockStore;
 use lore_revision::notification::NotificationSender;
 use lore_storage::ImmutableStore;
@@ -25,6 +24,7 @@ use tracing::info;
 
 use crate::auth::jwt::JwtVerifier;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::correlation::layer::CorrelationIdLayerBuilder;
 use crate::correlation::layer::TraceLayerConfig;
 use crate::grpc;
@@ -32,8 +32,10 @@ use crate::grpc::forwarded_lock_service::LoreForwardedLockService;
 use crate::grpc::forwarded_repository::v1::service::LoreForwardedRepositoryV1Service;
 use crate::grpc::forwarded_revision::v1::service::LoreForwardedRevisionV1Service;
 use crate::grpc::replication_service::LoreReplicationService;
+use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::server::bind_incoming;
 use crate::grpc::server::serve_with_tls;
+use crate::grpc::tower::grpc_response_trace::GrpcResponseTraceLayer;
 use crate::grpc::tower::tracing::LoreTracingLayer;
 use crate::hooks::HookDispatcher;
 use crate::tls::ReloadableCertificate;
@@ -44,27 +46,30 @@ use crate::tls::grpc_server_tls_config;
 // Copy and paste from the rust compiler for sanity
 type GrpcRouter = tonic::transport::server::Router<
     tower::layer::util::Stack<
-        tower::ServiceBuilder<
-            tower::layer::util::Stack<
-                lore_telemetry::grpc_tower_layer::GrpcMetricsLayer,
-                tower::layer::util::Identity,
-            >,
-        >,
+        grpc::tower::grpc_response_trace::GrpcResponseTraceLayer,
         tower::layer::util::Stack<
-            grpc::tower::tracing::LoreTracingLayer,
-            tower::layer::util::Stack<
+            tower::ServiceBuilder<
                 tower::layer::util::Stack<
-                    tower_http::trace::TraceLayer<
-                        tower_http::classify::SharedClassifier<
-                            tower_http::classify::GrpcErrorsAsFailures,
-                        >,
-                        crate::correlation::span::MakeCorrelationIdSpan,
-                    >,
-                    crate::correlation::layer::CorrelationIdLayer,
-                >,
-                tower::layer::util::Stack<
-                    crate::util::core_hop::CoreHopLayer,
+                    lore_telemetry::grpc_tower_layer::GrpcMetricsLayer,
                     tower::layer::util::Identity,
+                >,
+            >,
+            tower::layer::util::Stack<
+                grpc::tower::tracing::LoreTracingLayer,
+                tower::layer::util::Stack<
+                    tower::layer::util::Stack<
+                        tower_http::trace::TraceLayer<
+                            tower_http::classify::SharedClassifier<
+                                tower_http::classify::GrpcErrorsAsFailures,
+                            >,
+                            crate::correlation::span::MakeCorrelationIdSpan,
+                        >,
+                        crate::correlation::layer::CorrelationIdLayer,
+                    >,
+                    tower::layer::util::Stack<
+                        crate::util::core_hop::CoreHopLayer,
+                        tower::layer::util::Identity,
+                    >,
                 >,
             >,
         >,
@@ -90,10 +95,11 @@ impl GrpcInternalServerBuilder<WantsComponents> {
         lock_store: Option<Arc<dyn LockStore>>,
         notification_sender: Arc<dyn NotificationSender>,
         hook_dispatcher: Arc<HookDispatcher>,
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
         jwt_verifier: Option<JwtVerifier>,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         branch_list_concurrency: NonZeroUsize,
+        branch_list_reads: Arc<BranchListReads>,
     ) -> anyhow::Result<GrpcInternalServerBuilder<WantsTlsConfig>> {
         if !local_immutable_store.is_local() {
             return Err(anyhow!("Immutable store must be a local store"));
@@ -106,10 +112,11 @@ impl GrpcInternalServerBuilder<WantsComponents> {
             lock_store,
             notification_sender,
             hook_dispatcher,
-            environment,
+            registry,
             jwt_verifier,
             repository_authorizer,
             branch_list_concurrency,
+            branch_list_reads,
         }))
     }
 }
@@ -121,10 +128,11 @@ pub struct WantsTlsConfig {
     lock_store: Option<Arc<dyn LockStore>>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
-    environment: EnvironmentConfig,
+    registry: RepositoryRegistry,
     jwt_verifier: Option<JwtVerifier>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     branch_list_concurrency: NonZeroUsize,
+    branch_list_reads: Arc<BranchListReads>,
 }
 
 impl GrpcInternalServerBuilder<WantsTlsConfig> {
@@ -171,10 +179,11 @@ impl GrpcInternalServerBuilder<WantsTlsConfig> {
             lock_store: self.0.lock_store,
             notification_sender: self.0.notification_sender,
             hook_dispatcher: self.0.hook_dispatcher,
-            environment: self.0.environment,
+            registry: self.0.registry,
             jwt_verifier: self.0.jwt_verifier,
             repository_authorizer: self.0.repository_authorizer,
             branch_list_concurrency: self.0.branch_list_concurrency,
+            branch_list_reads: self.0.branch_list_reads,
             tls_config,
         }))
     }
@@ -187,10 +196,11 @@ pub struct WantsHttp2Config {
     lock_store: Option<Arc<dyn LockStore>>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
-    environment: EnvironmentConfig,
+    registry: RepositoryRegistry,
     jwt_verifier: Option<JwtVerifier>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     branch_list_concurrency: NonZeroUsize,
+    branch_list_reads: Arc<BranchListReads>,
     tls_config: Option<Arc<rustls::ServerConfig>>,
 }
 
@@ -221,6 +231,7 @@ impl GrpcInternalServerBuilder<WantsHttp2Config> {
             )
             .layer(LoreTracingLayer {})
             .layer(metrics_layer)
+            .layer(GrpcResponseTraceLayer {})
             .add_service(ReplicationServiceServer::new(LoreReplicationService::new(
                 self.0.local_immutable_store,
             )?));
@@ -233,12 +244,13 @@ impl GrpcInternalServerBuilder<WantsHttp2Config> {
                 self.0.hook_dispatcher.clone(),
                 rpc_timeout,
                 self.0.branch_list_concurrency,
+                self.0.branch_list_reads,
             ),
         ));
 
         router = router.add_service(ForwardedRepositoryServiceServer::new(
             LoreForwardedRepositoryV1Service::new(
-                self.0.environment,
+                self.0.registry,
                 self.0.jwt_verifier,
                 self.0.repository_authorizer,
                 self.0.immutable_store,
@@ -250,7 +262,7 @@ impl GrpcInternalServerBuilder<WantsHttp2Config> {
 
         if let Some(lock_store) = self.0.lock_store {
             router = router.add_service(ForwardedLockServiceServer::new(
-                LoreForwardedLockService::new(lock_store, rpc_timeout),
+                LoreForwardedLockService::new(lock_store, self.0.notification_sender, rpc_timeout),
             ));
         }
 

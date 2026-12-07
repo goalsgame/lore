@@ -15,13 +15,11 @@ use lore_base::runtime::processor_count;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeDeleteCompleteEventData;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreError;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeID;
@@ -48,7 +46,15 @@ use crate::revision_tree::handle::RevisionTreeInternal;
 /// One subtree to remove. The node must already exist and must not be the root.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode,
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
 )]
 pub struct LoreRevisionTreeDeleteEntry {
     /// Caller-chosen id echoed back as `entry_id` on this entry's `DELETE_COMPLETE`
@@ -59,7 +65,16 @@ pub struct LoreRevisionTreeDeleteEntry {
 
 /// Arguments for `lore_revision_tree_delete`.
 #[repr(C)]
-#[derive(Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(delete_impl)]
 pub struct LoreRevisionTreeDeleteArgs {
     /// Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
@@ -87,20 +102,6 @@ impl DeleteError {
     }
 }
 
-impl EventError for DeleteError {
-    fn translated(&self) -> LoreError {
-        match self {
-            DeleteError::InvalidArguments(_) => LoreError::InvalidArguments,
-            DeleteError::SlowDown(_) => LoreError::SlowDown,
-            DeleteError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 fn emit_delete_complete(entry_id: u64, node_count: u64, error_code: LoreErrorCode) {
     LoreEvent::RevisionTreeDeleteComplete(LoreRevisionTreeDeleteCompleteEventData {
         entry_id,
@@ -124,17 +125,6 @@ fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
         error_code,
     })
     .send();
-}
-
-/// The code the batch terminal reports for a finished call.
-#[lore_macro::test_pub]
-fn batch_error_code(result: &Result<(), DeleteError>) -> LoreErrorCode {
-    match result {
-        Ok(()) => LoreErrorCode::None,
-        Err(DeleteError::InvalidArguments(_)) => LoreErrorCode::InvalidArguments,
-        Err(DeleteError::SlowDown(_)) => LoreErrorCode::SlowDown,
-        Err(DeleteError::Internal(_)) => LoreErrorCode::Internal,
-    }
 }
 
 /// An entry the planning refused: the whole batch is rejected as a bad argument, attributed to
@@ -309,8 +299,6 @@ struct AddedRoot {
     parent: NodeID,
     name_hash: u64,
     entry_index: usize,
-    /// Whether it is a directory, as the delete read it: a file or a link holds nothing below.
-    directory: bool,
 }
 
 /// What a group of a level found: its nodes staged and its failures per entry, in `T`, the
@@ -369,7 +357,7 @@ impl Tally for Runs {
             _ => self.0.push(Run {
                 entry,
                 count: by,
-                failure: EntryFailure::None,
+                failure: EntryFailure::NONE,
             }),
         }
     }
@@ -391,7 +379,7 @@ impl Applied {
     fn new(entry_count: usize) -> Self {
         Self {
             counts: vec![0u64; entry_count],
-            failed: vec![EntryFailure::None; entry_count],
+            failed: vec![EntryFailure::NONE; entry_count],
         }
     }
 
@@ -408,7 +396,7 @@ impl Applied {
     /// that failed slowed, `INTERNAL` otherwise.
     fn emit(self, planned: &[Planned]) -> Result<(), DeleteError> {
         let mut failures = 0usize;
-        let mut strongest = EntryFailure::None;
+        let mut strongest = EntryFailure::NONE;
         for (index, item) in planned.iter().enumerate() {
             let failure = self.failed[index];
             if failure.failed() {
@@ -542,7 +530,7 @@ impl Found for LevelFound<Applied> {
     }
 
     fn fail_item(&mut self, item: &Tracked) {
-        self.tally.fail(item.entry_index, EntryFailure::Internal);
+        self.tally.fail(item.entry_index, EntryFailure::INTERNAL);
     }
 }
 
@@ -564,7 +552,7 @@ impl Found for Applied {
     }
 
     fn fail_item(&mut self, root: &AddedRoot) {
-        self.fail(root.entry_index, EntryFailure::Internal);
+        self.fail(root.entry_index, EntryFailure::INTERNAL);
     }
 }
 
@@ -587,7 +575,7 @@ async fn mark_group<T: Tally>(
                 }
             }
             Ok(LevelMark::Staged) => {}
-            Ok(LevelMark::Other) => found.tally.fail(item.entry_index, EntryFailure::Internal),
+            Ok(LevelMark::Other) => found.tally.fail(item.entry_index, EntryFailure::INTERNAL),
             Err(error) => found.tally.fail(item.entry_index, EntryFailure::of(&error)),
         }
     }
@@ -640,7 +628,6 @@ async fn sort_children<T>(
                 parent: item.node_id,
                 name_hash: child.name_hash,
                 entry_index: item.entry_index,
-                directory: child.is_directory(),
             });
         } else {
             found.next.push(Tracked {
@@ -653,33 +640,36 @@ async fn sort_children<T>(
     Ok(())
 }
 
-/// Whether the subtree below added node `root` holds a node that is not added: a tracked node moved
-/// into it, which a detach of the subtree would take along. A node staged for deletion is passed
-/// over with all below it: the commit frees it with the subtree. Links are leaves. `pending` is the
-/// caller's buffer for the directories still to walk, cleared on entry.
+/// Whether the subtree of `item` holds an added directory holding a node that is not added: a
+/// tracked node moved into it, which a detach of the directory would take along. Every directory
+/// is walked, not only those holding the staged bit, so the answer does not rest on the staged
+/// marks of the directories above an added node, which a climb that failed or was dropped leaves
+/// incomplete. A node staged for deletion is passed over with all below it: the commit frees it
+/// with the subtree. Links are leaves. `pending` is the caller's buffer for the directories still
+/// to walk, each with whether it is added, cleared on entry.
 async fn mixed(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
-    root: &AddedRoot,
-    pending: &mut Vec<NodeID>,
+    item: &Planned,
+    pending: &mut Vec<(NodeID, bool)>,
 ) -> Result<bool, StateError> {
-    if !root.directory {
+    if !item.directory {
         return Ok(false);
     }
     pending.clear();
-    pending.push(root.node_id);
-    while let Some(directory) = pending.pop() {
+    pending.push((item.node_id, item.staged_add));
+    while let Some((directory, added)) = pending.pop() {
         let mut children =
             StateNodeChildrenIterator::new(state.clone(), context.clone(), directory).await?;
         while let Some((child_id, child)) = children.next().await? {
             if child.is_staged_delete() {
                 continue;
             }
-            if !child.is_staged_add() {
+            if added && !child.is_staged_add() {
                 return Ok(true);
             }
             if child.is_directory() {
-                pending.push(child_id);
+                pending.push((child_id, child.is_staged_add()));
             }
         }
     }
@@ -744,7 +734,7 @@ async fn detach_group<T: Tally>(
             .await
         {
             Ok(Some(count)) => tally.count(root.entry_index, count),
-            Ok(None) => tally.fail(root.entry_index, EntryFailure::Internal),
+            Ok(None) => tally.fail(root.entry_index, EntryFailure::INTERNAL),
             Err(error) => tally.fail(root.entry_index, EntryFailure::of(&error)),
         }
     }
@@ -766,11 +756,18 @@ pub async fn apply_plan(
 /// finish. An entry that failed reports nothing removed, since part of its subtree is in whichever
 /// state the failure left it.
 ///
-/// Tracked nodes are staged for deletion a level at a time, top-down, each level read from the
-/// chain heads the level above read under its marks' locks, so a child added or restored meanwhile
-/// is reached, staged and counted, or refused under the lock. Then every added subtree an entry
-/// reached is checked whole, one holding a tracked node failing its entry with nothing detached,
-/// and the subtrees of the entries left are detached onto the pending queue.
+/// Each entry's subtree is checked first ([`check_entries`]). Then tracked nodes are staged for
+/// deletion a level at a time, top-down, each level read from the chain heads the level above read
+/// under its marks' locks, so a child added or restored meanwhile is reached, staged and counted,
+/// or refused under the lock, and the added subtrees the entries that have not failed reached are
+/// detached onto the pending queue.
+///
+/// No added subtree is checked again after the marks: an added directory the check did not see,
+/// added since, holds only added nodes. A tracked node stands below an added directory only where
+/// a move put it or a restore took it back, and each takes the State's moves permit (C10): a move
+/// in `move_batch` (`move_node.rs`) before its plan, and a restore below an added directory in
+/// `State::restore_ordered` (lore-revision's `state/node/rewrite.rs`). This call holds the permit
+/// from before its plan to after its last change ([`delete_batch`]).
 async fn apply(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
@@ -781,24 +778,7 @@ async fn apply(
         next: Vec::new(),
         added: Vec::new(),
     };
-    let mut level: Vec<Tracked> = Vec::new();
-    for (entry_index, item) in planned.iter().enumerate() {
-        if item.staged_add {
-            found.added.push(AddedRoot {
-                node_id: item.node_id,
-                parent: item.parent,
-                name_hash: item.name_hash,
-                entry_index,
-                directory: item.directory,
-            });
-        } else {
-            level.push(Tracked {
-                node_id: item.node_id,
-                parent: item.parent,
-                entry_index,
-            });
-        }
-    }
+    let mut level = check_entries(state, context, planned, &mut found).await;
     while !level.is_empty() {
         mark_level(state, context, level, &mut found).await;
         level = std::mem::take(&mut found.next);
@@ -809,19 +789,55 @@ async fn apply(
         added,
         ..
     } = found;
-    let mut pending = Vec::new();
-    for root in &added {
-        if applied.failed[root.entry_index].failed() {
-            continue;
-        }
-        match mixed(state, context, root, &mut pending).await {
-            Ok(false) => {}
-            Ok(true) => applied.fail(root.entry_index, EntryFailure::Internal),
-            Err(error) => applied.fail(root.entry_index, EntryFailure::of(&error)),
-        }
-    }
     detach_added(state, context, added, &mut applied).await;
     applied
+}
+
+/// Checks each entry's subtree ([`mixed`]), failing in `found` an entry whose subtree holds a
+/// tracked node below an added directory, or cannot be read, with nothing staged or detached, and
+/// sorts the entries left: an added root into `found`, a tracked one into the level answered, the
+/// first to stage. A subtree is walked only while the State may hold a tracked node below an added
+/// directory ([`State::may_hold_tracked_below_added`]): unset, no subtree can be mixed, whatever
+/// the staged marks of its directories, since a move notes it before any mark, under the moves
+/// permit this call holds. Set, the walk takes every directory, so it does not rest on those marks
+/// either.
+async fn check_entries(
+    state: &Arc<State>,
+    context: &Arc<RepositoryContext>,
+    planned: &[Planned],
+    found: &mut LevelFound<Applied>,
+) -> Vec<Tracked> {
+    let tracked_below_added = state.may_hold_tracked_below_added();
+    let mut level = Vec::new();
+    let mut pending = Vec::new();
+    for (entry_index, item) in planned.iter().enumerate() {
+        if tracked_below_added {
+            let failure = match mixed(state, context, item, &mut pending).await {
+                Ok(false) => EntryFailure::NONE,
+                Ok(true) => EntryFailure::INTERNAL,
+                Err(error) => EntryFailure::of(&error),
+            };
+            if failure.failed() {
+                found.tally.fail(entry_index, failure);
+                continue;
+            }
+        }
+        if item.staged_add {
+            found.added.push(AddedRoot {
+                node_id: item.node_id,
+                parent: item.parent,
+                name_hash: item.name_hash,
+                entry_index,
+            });
+        } else {
+            level.push(Tracked {
+                node_id: item.node_id,
+                parent: item.parent,
+                entry_index,
+            });
+        }
+    }
+    level
 }
 
 /// Remove a batch of subtrees from the revision being built.
@@ -873,7 +889,8 @@ async fn apply(
 /// Atomicity covers the rules checked here, which is every rule a caller can
 /// break through the arguments. A failure after the checks pass — a block that
 /// cannot be read, or a tree changing under the walk — belongs to the entry
-/// whose subtree hit it: that entry reports `INTERNAL` with nothing removed,
+/// whose subtree hit it: that entry reports the State's own code, or `INTERNAL`
+/// for a tree that changed under the walk, with nothing removed,
 /// every other entry reports its own outcome, and the call reports `INTERNAL`
 /// for the batch. An entry the tree gave up on under load, heavy concurrent
 /// change or a store asking it to slow down, reports `SLOW_DOWN` instead, which a
@@ -887,15 +904,21 @@ async fn apply(
 /// that are two adjacent levels of the tracked subtrees being removed, the one
 /// being staged and the next, collected from the chain heads its marks read, at a
 /// few dozen bytes per node; one record per added subtree root found, held to the
-/// end of the batch; and, while an added subtree is checked, its directories still
-/// to walk.
+/// end of the batch; and, while an entry's subtree is checked, its directories
+/// still to walk.
+///
+/// Each entry's subtree is checked before any of it is staged, walking every
+/// directory of it but those staged for deletion: an added directory holding a
+/// node the loaded revision holds, moved there, fails the entry with `INTERNAL`,
+/// and the entry changes nothing. A subtree is walked only once a move has put a
+/// node the loaded revision holds into an added directory since the last commit.
 ///
 /// Staging fans out. Nodes are staged one depth level at a time and a level's
 /// nodes spread over at most one task per processor, since a tag is a flag write
 /// under the node's own block lock, beside a read lock of its parent's, and
-/// touches no parent or sibling pointer. Each added subtree is checked whole,
-/// then detached from its directory in one step, its nodes kept for the commit to
-/// free; detaches from one directory run one after another. Per-entry events fire
+/// touches no parent or sibling pointer. Each added subtree is then detached from
+/// its directory in one step, its nodes kept for the commit to free; detaches
+/// from one directory run one after another. Per-entry events fire
 /// in entry order after the whole batch has been walked, and carry a count only
 /// on success. A node staged for deletion inside an added subtree, by a move
 /// there then a delete, is not counted again.
@@ -908,15 +931,15 @@ async fn apply(
 /// with it, and one after is refused. A restore of a node below an added
 /// directory, which stands there only once a move put it there, waits for the
 /// permit instead: landing first, it makes the added subtree mixed, so the
-/// delete's entry fails with `INTERNAL` and nothing is detached. The batch runs
+/// delete's entry fails with `INTERNAL` and changes nothing. The batch runs
 /// in a task the call waits for, so a call dropped part way still finishes its
 /// batch, and reports nothing.
-pub async fn delete(
+pub fn delete(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeDeleteArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, delete_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, delete_impl)
 }
 
 /// Plan and apply one batch in a task of its own, then report what it found. Split out of the
@@ -954,14 +977,33 @@ async fn delete_batch(
             Err(rejection) => return Ok(Err(rejection)),
         };
         let applied = apply(&state, &context, &planned).await;
+        let drained = if state.holds_promoted_moves() {
+            Box::pin(lore_revision::file::stage::stage_promoted_moves_of_call(
+                &context,
+                &state,
+                Some(&permit),
+            ))
+            .await
+            .map(drop)
+        } else {
+            Ok(())
+        };
         drop(permit);
         drop(access);
         drop(guard);
-        Ok::<_, DeleteError>(Ok((planned, applied)))
+        Ok::<_, DeleteError>(Ok((planned, applied, drained)))
     }));
     let found = task.await.internal("run the delete's task")??;
     match found {
-        Ok((planned, applied)) => applied.emit(&planned),
+        Ok((planned, applied, drained)) => {
+            applied.emit(&planned)?;
+            drained.map_err(|error| {
+                DeleteError::internal_with_context(
+                    error,
+                    "stage the moves of directories the deletions were in",
+                )
+            })
+        }
         Err(rejection) => Err(rejection.emit()),
     }
 }
@@ -984,7 +1026,7 @@ async fn delete_impl(
         async move |internal: Arc<RevisionTreeInternal>, args: LoreRevisionTreeDeleteArgs| {
             let call_id = args.batch_id;
             let result = delete_batch(internal, args).await;
-            emit_batch_complete(call_id, batch_error_code(&result));
+            emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
     )

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use chrono::DateTime;
 use clap::Args;
 use clap::Subcommand;
 use lore::call_delegation::run_command;
@@ -16,6 +15,7 @@ use lore::file::DEFAULT_MAX_REVISIONS;
 use lore::file::LoreFileAuditArgs;
 use lore::file::LoreFileObliterateArgs;
 use lore::interface::*;
+use lore_base::timestamp;
 use parking_lot::Mutex;
 
 use crate::cli::EventCallbackExt;
@@ -522,6 +522,18 @@ pub struct FileDirtyPathsArgs {
     /// Path to a targets file containing all the paths to all files
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+
+    /// Mark a file the current revision holds only where its name, size, mode or modified time
+    /// changed.
+    ///
+    /// Its name as the file system spells it is compared with the name Lore holds for it, a rename
+    /// marked with `lore dirty move` included, its size and its mode with the current revision, and
+    /// its modified time with its modified-time record. A file that matches is left unmarked, and
+    /// its dirty mark is cleared unless it is staged or marked moved, or lies in a folder of a
+    /// linked repository that another link also mounts. No content is read, so a file with no
+    /// record is marked, as is each file of a FUSE instance.
+    #[clap(long, action)]
+    check_dirty: bool,
 }
 
 #[derive(Args)]
@@ -739,13 +751,12 @@ pub fn print_metadata(
         }
         LoreMetadata::Numeric(value) => {
             if metadata.key.as_str() == metadata::TIMESTAMP
-                && let Some(timestamp) = DateTime::from_timestamp_millis(*value as i64)
+                && let Some(timestamp) = util::rfc2822_display(*value)
             {
                 println!(
-                    "{}{key:<10}:{} {}",
+                    "{}{key:<10}:{} {timestamp}",
                     CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    timestamp.to_rfc2822()
+                    anstyle::Reset
                 );
                 return;
             }
@@ -1266,7 +1277,10 @@ pub fn handle_file_dirty(globals: LoreGlobalArgs, args: &FileDirtyArgs) -> u8 {
             return 1;
         }
 
-        let dirty_args = LoreFileDirtyArgs { paths };
+        let dirty_args = LoreFileDirtyArgs {
+            paths,
+            check_dirty: u8::from(args.paths.check_dirty),
+        };
 
         return run_command(globals, dirty_args.into(), callback) as u8;
     }
@@ -1554,7 +1568,7 @@ pub fn handle_file_history(globals: LoreGlobalArgs, args: &FileHistoryArgs) -> u
                     print_metadata(data, None, None);
                 }
             }
-            LoreEvent::Complete(_) | LoreEvent::Error(_) if oneline => {
+            LoreEvent::Complete(_) if oneline => {
                 oneline_state.flush();
             }
             LoreEvent::Maintenance(data) => {
@@ -1578,13 +1592,12 @@ fn audit_span(line_first: u32, line_last: u32) -> String {
     }
 }
 
-/// The day a revision was committed, and `-` where it records no timestamp.
+/// The day a revision was committed, and `-` where it records no timestamp or one outside the
+/// years -9999 to 9999.
 #[lore_macro::test_pub]
-fn audit_date(timestamp: u64) -> String {
-    match DateTime::from_timestamp_millis(timestamp as i64) {
-        Some(timestamp) if timestamp.timestamp_millis() != 0 => {
-            timestamp.format("%Y-%m-%d").to_string()
-        }
+fn audit_date(millis: u64) -> String {
+    match timestamp::from_unix_millis(millis as i64) {
+        Some(time) if millis != 0 => timestamp::date(time),
         _ => "-".to_string(),
     }
 }
@@ -1857,13 +1870,6 @@ pub fn handle_file_write(globals: LoreGlobalArgs, args: &FileWriteArgs) -> u8 {
                 );
             }
             LoreEvent::Complete(_) => {}
-            LoreEvent::Error(_data) => {
-                println!(
-                    "{}Failed to write file{}",
-                    CommonStyles::FAILURE,
-                    anstyle::Reset
-                );
-            }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -1907,13 +1913,6 @@ pub fn handle_file_obliterate(globals: LoreGlobalArgs, args: &FileObliterateArgs
                 }
             }
             LoreEvent::Complete(_) => {}
-            LoreEvent::Error(_data) => {
-                println!(
-                    "{}Failed to obliterate file{}",
-                    CommonStyles::FAILURE,
-                    anstyle::Reset
-                );
-            }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -1975,13 +1974,6 @@ pub fn handle_file_dump(globals: LoreGlobalArgs, args: &FileDumpArgs) -> u8 {
                 );
             }
             LoreEvent::Complete(_) => {}
-            LoreEvent::Error(_data) => {
-                println!(
-                    "{}Failed to dump file{}",
-                    CommonStyles::FAILURE,
-                    anstyle::Reset
-                );
-            }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -2016,8 +2008,7 @@ pub fn handle_file_dependency_add(globals: LoreGlobalArgs, args: &FileDependency
     let tags: Vec<LoreString> = args
         .tags
         .as_ref()
-        .map(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let add_args = dependency::LoreFileDependencyAddArgs {
         paths: LoreArray::from_vec(vec![LoreString::from(args.source.as_str())]),
@@ -2069,8 +2060,7 @@ pub fn handle_file_dependency_remove(
     let tags: Vec<LoreString> = args
         .tags
         .as_ref()
-        .map(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let remove_args = dependency::LoreFileDependencyRemoveArgs {
         paths: LoreArray::from_vec(vec![LoreString::from(args.source.as_str())]),
@@ -2109,13 +2099,11 @@ pub fn handle_file_dependency_list(globals: LoreGlobalArgs, args: &FileDependenc
     let paths: Vec<LoreString> = args
         .paths
         .as_ref()
-        .map(|p| p.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|p| p.iter().map(|s| LoreString::from(s.as_str())).collect());
     let tags: Vec<LoreString> = args
         .tags
         .as_ref()
-        .map(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let list_args = dependency::LoreFileDependencyListArgs {
         paths: LoreArray::from_vec(paths),

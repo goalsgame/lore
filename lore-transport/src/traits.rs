@@ -10,13 +10,18 @@ use lore_base::types::*;
 use crate::auth::AuthEndpoint;
 use crate::connection::Connection;
 use crate::connection::SuppliedCredentials;
+use crate::error::BranchPushError;
 use crate::error::ProtocolError;
+use crate::error::RepositoryRenameError;
+use crate::error::ScopeRequestError;
+use crate::quic::client::CongestionAlgorithm;
 use crate::types::*;
 
 /// Protocol interface
 #[async_trait]
 pub trait Protocol: Send + Sync {
-    /// Connect to remote storage service
+    /// Connect to remote storage service, pacing what it sends with `congestion_algorithm` where
+    /// the transport has a congestion controller.
     #[allow(clippy::too_many_arguments)]
     async fn storage(
         &self,
@@ -27,6 +32,7 @@ pub trait Protocol: Send + Sync {
         partition: Partition,
         index: usize,
         credentials: &Arc<SuppliedCredentials>,
+        congestion_algorithm: CongestionAlgorithm,
     ) -> Result<Arc<dyn Storage>, ProtocolError>;
 
     /// Connect to remote revision service, over gRPC as every protocol reaches it.
@@ -132,6 +138,13 @@ pub trait Storage: Send + Sync {
 
     /// Stop an active session, releasing server-side capacity.
     async fn session_stop(&self, session_id: u32) -> Result<(), ProtocolError>;
+
+    /// The congestion controller the transport connection runs, as the transport reports it, where
+    /// it has one.
+    #[cfg(feature = "test-util")]
+    async fn running_congestion_algorithm(&self) -> Option<CongestionAlgorithm> {
+        None
+    }
 
     /// Get the immutable fragment and payload for address
     async fn get(
@@ -284,7 +297,8 @@ pub trait Storage: Send + Sync {
 /// Revision protocol
 #[async_trait]
 pub trait Revision: Send + Sync {
-    /// Create a branch with the given identifier and name and parent branch stack.
+    /// Create a branch with the given identifier and name and parent branch stack, in `scope`
+    /// where it names one and otherwise in the scope the remote has it inherit.
     /// Returns the branch's record, whose latest revision tells a created branch from one that
     /// already existed.
     async fn branch_create(
@@ -294,6 +308,7 @@ pub trait Revision: Send + Sync {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<ScopeId>,
     ) -> Result<BranchRecord, ProtocolError>;
 
     /// Destroy the given branch
@@ -306,16 +321,17 @@ pub trait Revision: Send + Sync {
         name: Option<&str>,
     ) -> Result<BranchQueryResponse, ProtocolError>;
 
-    /// Push a new LATEST pointer for branch. Returns the (new) current LATEST pointer for the branch,
-    /// if this is different from the given LATEST pointer the operation failed due to the
-    /// LATEST pointer having moved.
+    /// Offer `latest` as the latest revision of `branch`, and return the latest the remote holds
+    /// after it. A remote that refuses the offer because its latest has moved on, or because a
+    /// fast-forward merge onto it conflicts, and marks that refusal, fails it with
+    /// `BranchAdvanced`, and one that lacks a fragment the revision names with `AddressNotFound`.
     async fn branch_push(
         &self,
         branch: BranchId,
         latest: Hash,
         force: bool,
         fast_forward_merge: bool,
-    ) -> Result<BranchPushResponse, ProtocolError>;
+    ) -> Result<BranchPushResponse, BranchPushError>;
 
     /// List the live branches, and the archived ones too with `include_deleted`; with `creator`,
     /// only those it created.
@@ -372,6 +388,9 @@ pub trait Repository: Send + Sync {
     /// Delete a repository
     async fn delete(&self, id: RepositoryId) -> Result<(), ProtocolError>;
 
+    /// Rename the repository `id` to `name`. Its ID does not change.
+    async fn rename(&self, id: RepositoryId, name: &str) -> Result<(), RepositoryRenameError>;
+
     /// Get repository metadata from id or name
     async fn query(
         &self,
@@ -392,6 +411,38 @@ pub trait Repository: Send + Sync {
         expected: Hash,
         new: Hash,
     ) -> Result<MetadataSetResult, ProtocolError>;
+
+    /// Create scope `id` named `name` in `repository`, or restore the archived scope `id` under
+    /// `name`, and return it. A server that predates scopes fails every scope request with
+    /// `NotSupported`.
+    async fn scope_create(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// The scope of `repository` that `query` names.
+    async fn scope_get(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// Rename the live scope `id` of `repository` to `name`, and return it.
+    async fn scope_rename(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// Archive scope `id` of `repository`, and return it archived.
+    async fn scope_archive(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<Scope, ScopeRequestError>;
 }
 
 /// Admin protocol

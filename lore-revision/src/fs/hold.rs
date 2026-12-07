@@ -8,7 +8,9 @@
 //! [`check`] refuses a change that would replace a local one, [`apply`] carries the held State to
 //! the target in place, keeping local changes, and [`report`] reports what the hold changes as a
 //! sync reports what it realizes. What the provider keeps beside the held State, the content of
-//! its local files, [`apply`] changes through [`HoldHost`].
+//! its local files, [`check`] compares through [`LocalContent`] and [`apply`] changes through
+//! [`HoldHost`]. A provider that describes a hold's changes to its mount, as SWFS does, takes
+//! [`changes`], [`check`] and [`report`] and applies nothing to a State.
 //!
 //! [`FilesystemProvider::holds_state`]: crate::fs::filesystem_provider::FilesystemProvider::holds_state
 //! [`InstanceOperationImpl::hold_state`]: crate::fs::filesystem_provider::InstanceOperationImpl::hold_state
@@ -35,6 +37,7 @@ use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
 use crate::hash::hash_string;
+use crate::interface::LoreNodeType;
 use crate::lore_error;
 use crate::lore_info;
 use crate::node::INVALID_NODE;
@@ -45,7 +48,6 @@ use crate::node::NodeID;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::revision::sync::LoreRevisionSyncFileEventData;
-use crate::revision::sync::LoreRevisionSyncProgressEventData;
 use crate::revision::sync::SyncRealizeStats;
 use crate::state;
 use crate::state::AttachCheck;
@@ -66,26 +68,36 @@ pub type Before = Option<Arc<State>>;
 
 /// The changes that carry `held`, a State at a revision with its local changes, to `target`: the
 /// unfiltered diff from that revision, read clean, so neither a view nor the local changes decide
-/// it, with each path of `unsettled`, which an incomplete apply changed, applied again. Sorted by
-/// path. With them, that revision's State, read clean, where the revision moves.
+/// it, with each path of `unsettled`, which an incomplete apply changed or a reset re-places
+/// ([`add_reset_paths`]), applied again. Sorted by path. Beside them, the change of each link node
+/// whose pin or source moved where the diff names what of the linked content changes, as a sync of
+/// an ordinary instance reports, and nothing of the node, which the same walk notes
+/// ([`state::DiffFlags::NotesLinkNodes`]): a hold serves a link from its node, so the apply
+/// replaces the node, and the swap drops the inode the kernel holds for it. Those are neither
+/// checked for local changes nor reported. Sorted by path. With them, that revision's State, read
+/// clean, where the revision moves: `read` where given, which it is.
 pub async fn changes(
     held: (&Arc<RepositoryContext>, &Arc<State>),
     target: (&Arc<RepositoryContext>, &Arc<State>),
     unsettled: &BTreeMap<String, bool>,
-) -> Result<(Vec<NodeChange>, Before), StateError> {
+    read: Option<Arc<State>>,
+) -> Result<(Vec<NodeChange>, Vec<NodeChange>, Before), StateError> {
     let revision = held.1.revision();
     let moves = target.1.revision() != revision;
     if !moves && unsettled.is_empty() {
-        return Ok((Vec::new(), None));
+        return Ok((Vec::new(), Vec::new(), None));
     }
     let (mut changes, before) = if moves {
-        let current = State::deserialize(held.0.clone(), revision).await?;
-        let changes = state::diff_collect(
+        let current = match read {
+            Some(read) => read,
+            None => State::deserialize(held.0.clone(), revision).await?,
+        };
+        let changes = state::diff_collect_flagged(
             held.0.clone(),
             current.clone(),
             target.0.clone(),
             target.1.clone(),
-            None,
+            state::DiffFlags::NotesLinkNodes,
             FilterMode::empty(),
         )
         .await?;
@@ -103,7 +115,243 @@ pub async fn changes(
         }
         crate::change::sort_by_path(&mut changes);
     }
-    Ok((changes, before))
+    let links = changes
+        .extract_if(.., |change| change.flags.contains(Flags::LinkNode))
+        .collect();
+    Ok((changes, links, before))
+}
+
+/// What a provider holding its state places at a name of the State it serves.
+#[derive(Clone, Copy)]
+pub enum Placing<'a> {
+    /// A link node, in place of what stands there, or, for `None`, the taking away of the link
+    /// standing there ([`place_link`]).
+    Link(Option<&'a Node>),
+    /// A copy of the node a State names, with every node below it, where nothing stands there
+    /// ([`place_copy`]).
+    Copy(&'a state::NodeMapping),
+}
+
+/// Places `link` as `name` below directory `parent` of `state`, a State a provider serves, in place
+/// of what stands there, or takes away the link standing there where `None`, as a swap places a
+/// link its target holds: the copy is clean and serves the link from its node (ADR-00036), and
+/// what it replaces goes whole and counts as no local deletion. Answers whether `state` changed:
+/// not where the same link stands, nor, for `None`, where no link does.
+pub async fn place_link(
+    (repository, state): (&Arc<RepositoryContext>, &State),
+    parent: NodeID,
+    name: &str,
+    link: Option<&Node>,
+) -> Result<bool, StateError> {
+    let name_hash = hash_string(name);
+    let held = match state
+        .find_subnode(repository.clone(), parent, name_hash)
+        .await
+    {
+        Ok(found) => Some((found, state.node(repository.clone(), found).await?)),
+        Err(error) if error.is_node_not_found() => None,
+        Err(error) => return Err(error),
+    };
+    match (&held, link) {
+        (Some((_, held)), Some(link)) if same_link(held, link) => return Ok(false),
+        (Some((_, held)), None) if !held.is_link() => return Ok(false),
+        (None, None) => return Ok(false),
+        _ => {}
+    }
+    if let Some((found, _)) = held
+        && !detach_if(state, repository, found, Detach::Always).await?
+    {
+        return Err(StateError::internal(format!(
+            "taking away what stands at '{name}' for a link failed"
+        )));
+    }
+    let Some(link) = link else {
+        return Ok(true);
+    };
+    let copy = Node {
+        name_hash,
+        ..copy_of(link)
+    };
+    match state
+        .swap()
+        .node_attach_tree(repository.clone(), parent, &copy, name)
+        .await?
+    {
+        TreeAttach::Building(build) => match build.publish().await? {
+            AttachOutcome::Attached(_) => Ok(true),
+            AttachOutcome::Exists(_) => Err(attached_meanwhile(name)),
+        },
+        TreeAttach::Exists(_) => Err(attached_meanwhile(name)),
+    }
+}
+
+/// Places a copy of the node `side` names, with every node below it, as `name` below directory
+/// `parent` of `state`, a State a provider serves, where nothing stands there, as a swap places
+/// what its target holds: the copy is clean. Answers whether it placed it: not where something
+/// stands at the name, which stays.
+pub async fn place_copy(
+    (repository, state): (&Arc<RepositoryContext>, &State),
+    parent: NodeID,
+    name: &str,
+    side: &state::NodeMapping,
+) -> Result<bool, StateError> {
+    let node = side.state.node(side.repository.clone(), side.node).await?;
+    let copy = Node {
+        name_hash: hash_string(name),
+        ..copy_of(&node)
+    };
+    let mut build = match state
+        .swap()
+        .node_attach_tree(repository.clone(), parent, &copy, name)
+        .await?
+    {
+        TreeAttach::Building(build) => build,
+        TreeAttach::Exists(_) => return Ok(false),
+    };
+    if node.is_directory()
+        && let Err(error) = fill_with(&mut build, side, (None, &mut 0)).await
+    {
+        Box::pin(build.abandon()).await;
+        return Err(error);
+    }
+    match build.publish().await? {
+        AttachOutcome::Attached(_) => Ok(true),
+        AttachOutcome::Exists(_) => Ok(false),
+    }
+}
+
+/// The error of a link placed where something was attached since what stood there was taken
+/// away.
+fn attached_meanwhile(name: &str) -> StateError {
+    StateError::internal(format!(
+        "placing a link at '{name}' found a node attached there meanwhile"
+    ))
+}
+
+/// The side of a change at `path` holding `held`, node and record, of `state`, or nothing.
+fn side_of(
+    (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    held: Option<(NodeID, &Node)>,
+    path: &RelativePath,
+) -> NodeChangeState {
+    let absent = NodeChangeState {
+        mapping: state::NodeMapping {
+            repository: repository.clone(),
+            state: state.clone(),
+            path: path.clone(),
+            node: INVALID_NODE,
+        },
+        observed: None,
+        flags: NodeFlags::NoFlags,
+        address: Default::default(),
+        mode: 0,
+    };
+    match held {
+        Some((id, node)) => absent.from_child(id, node, path.clone()),
+        None => absent,
+    }
+}
+
+/// Adds to `replaced` each path at which the held State `paths` resolves holds a local change to a
+/// path its revision tracks, for a hold resetting local changes to re-place
+/// ([`HoldOptions::reset_local`]), spelled as `revision`, the held State's revision read clean,
+/// spells it: each local file or link standing where `revision` holds a node, false, and each
+/// path of `deleted`, the provider's local deletions, that `revision` holds, true, as it may lack
+/// the target's node. A deletion of a path `target` lacks too, where nothing stands now, is left
+/// to the diff, whose change there says what the path held. Local files at paths `revision` does
+/// not hold, added or moved there, are left out, so the reset keeps them. A path `replaced` holds
+/// already keeps its value, but a deletion adds back. Answers each directory, tracked or made
+/// again, that the held State spells otherwise than `revision`, a rename in case alone, as its
+/// path and the path under `revision`'s name. Of the directories holding no local change, only
+/// the root is listed.
+#[allow(clippy::while_let_loop)] // Keep the popped value out of the await state.
+pub async fn add_reset_paths(
+    paths: &mut Resolver<'_>,
+    (repository, revision): (&Arc<RepositoryContext>, &State),
+    target: (&Arc<RepositoryContext>, &State),
+    deleted: &[RelativePath],
+    replaced: &mut BTreeMap<String, bool>,
+) -> Result<Vec<(RelativePath, RelativePath)>, StateError> {
+    let mut respelled = Vec::new();
+    let mut pending = vec![(ROOT_NODE, RelativePath::new())];
+    loop {
+        let Some((dir, path)) = pending.pop() else {
+            break;
+        };
+        let count = paths.index(dir).await?.len();
+        for at in 0..count {
+            let child = paths.children[&dir][at].1;
+            let held = paths.node(child).await?;
+            if held.is_discarded() || held.parent != dir {
+                continue;
+            }
+            let added = held.is_dirty_add();
+            let walked = held.is_directory() && held.is_dirty() && !added;
+            let edited = !held.is_directory() && !added && is_local(&held);
+            if !walked && !edited && !(held.is_directory() && added) {
+                continue;
+            }
+            let name = paths
+                .state
+                .node_name_clone(paths.repository.clone(), child)
+                .await?;
+            let child_path = path.join(&name);
+            let tracked = tracked_spelling(repository, revision, &child_path).await?;
+            if !held.is_directory() {
+                if let Some(tracked) = tracked {
+                    replaced.entry(tracked).or_insert(false);
+                }
+                continue;
+            }
+            if let Some(tracked) = tracked
+                && let Some(tracked_name) = tracked.rsplit('/').next()
+                && tracked_name != name
+            {
+                respelled.push((child_path.clone(), path.join(tracked_name)));
+            }
+            if walked {
+                pending.push((child, child_path));
+            }
+        }
+    }
+    for path in deleted {
+        let Some(tracked) = tracked_spelling(repository, revision, path).await? else {
+            continue;
+        };
+        if tracked_node(target.0, target.1, path).await?.is_some()
+            || paths.at(path).await?.is_some()
+        {
+            replaced.insert(tracked, true);
+        }
+    }
+    Ok(respelled)
+}
+
+/// The path at which `state` holds a node at `path`, compared case-folded, as `state` spells it;
+/// `None` where it holds none there, or reaches it through a link.
+async fn tracked_spelling(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    path: &RelativePath,
+) -> Result<Option<String>, StateError> {
+    match tracked_node(repository, state, path).await? {
+        Some(node) => Ok(Some(state.node_path(repository.clone(), node).await?)),
+        None => Ok(None),
+    }
+}
+
+/// The node `state` holds at `path`, compared case-folded; `None` where it holds none there, or
+/// reaches it through a link.
+async fn tracked_node(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    path: &RelativePath,
+) -> Result<Option<NodeID>, StateError> {
+    match state.locate_node(repository.clone(), path.as_str()).await {
+        Ok(found) => Ok(found.own_node()),
+        Err(error) if error.is_node_not_found() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// What carrying `held`, a State at a revision with its local changes, to `target` changes in what
@@ -268,6 +516,36 @@ impl<'a> Resolver<'a> {
         Ok(found)
     }
 
+    /// The path of the local change a link placed at `path` would replace: a local file or link
+    /// standing above `path`, or `path` where one stands at or below it, a directory added locally
+    /// included; `None` where it replaces none.
+    pub async fn replaced_by_link(
+        &mut self,
+        path: &RelativePath,
+    ) -> Result<Option<RelativePath>, StateError> {
+        if let Some(above) = self.local_above(path).await? {
+            return Ok(Some(above));
+        }
+        Ok(match self.at(path).await? {
+            Some((node, record)) if self.holds_local_change(node, &record, true).await? => {
+                Some(path.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether `link` stands at `path` as it is ([`same_link`]).
+    pub async fn holds_link(
+        &mut self,
+        path: &RelativePath,
+        link: &Node,
+    ) -> Result<bool, StateError> {
+        Ok(self
+            .at(path)
+            .await?
+            .is_some_and(|(_, held)| same_link(&held, link)))
+    }
+
     /// What stands at `path`, with its record.
     async fn at(&mut self, path: &RelativePath) -> Result<Option<(NodeID, Node)>, StateError> {
         match self.dir(&path.parent_path()).await? {
@@ -276,12 +554,15 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Whether a local file or link stands above `path` in place of a directory, which a change at
-    /// `path` would replace.
-    async fn below_local(&mut self, path: &RelativePath) -> Result<bool, StateError> {
+    /// The path of the local file or link standing above `path` in place of a directory, which a
+    /// change at `path` would replace; `None` where none does.
+    async fn local_above(
+        &mut self,
+        path: &RelativePath,
+    ) -> Result<Option<RelativePath>, StateError> {
         let parent = path.parent_path();
         if self.dir(&parent).await?.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let parent = parent.as_str();
         let mut dir = ROOT_NODE;
@@ -295,12 +576,13 @@ impl<'a> Resolver<'a> {
                 dir = found;
                 continue;
             }
-            return Ok(self
+            let local = self
                 .child(dir, ancestor.name())
                 .await?
-                .is_some_and(|(_, held)| !held.is_directory() && is_local(&held)));
+                .is_some_and(|(_, held)| !held.is_directory() && is_local(&held));
+            return Ok(local.then_some(ancestor));
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Whether a child of the root is dirty. A local change dirties each of its ancestors but the
@@ -381,13 +663,13 @@ pub type Matching = BTreeMap<String, (Address, u64)>;
 /// the change replaces and with what it brings, and one holding either loses nothing: it is
 /// answered in what matches. The held State marks the ancestors of each local change dirty, as
 /// `State::node_mark` does.
-pub async fn check<H: HoldHost>(
+pub async fn check<H: LocalContent>(
     (host, paths): (&H, &mut Resolver<'_>),
     changes: &[NodeChange],
     options: HoldOptions,
 ) -> Result<Matching, FsError> {
     let mut matching = Matching::new();
-    if options.overwrite_local || options.keep_local || changes.is_empty() {
+    if options.overwrites_local() || options.keep_local || changes.is_empty() {
         return Ok(matching);
     }
     lore_info!("Verifying {} changes with the held state", changes.len());
@@ -420,7 +702,7 @@ pub async fn check<H: HoldHost>(
 /// of a tracked file holding what the change removes or brings there is none, and goes to
 /// `matching`, as does one below a directory the change removes holding what the revision holds
 /// at its path.
-async fn replaces_local<'c, H: HoldHost>(
+async fn replaces_local<'c, H: LocalContent>(
     (host, paths): (&H, &mut Resolver<'_>),
     change: &'c NodeChange,
     matching: &mut Matching,
@@ -445,7 +727,7 @@ async fn replaces_local<'c, H: HoldHost>(
                     && !holds_side(host, path, &record, [Some(&change.from), None], matching)
                         .await?
             }
-            None => paths.below_local(path).await?,
+            None => paths.local_above(path).await?.is_some(),
         };
         if replaced {
             return Ok(Some(path));
@@ -464,7 +746,7 @@ async fn replaces_local<'c, H: HoldHost>(
             paths.holds_local_change(node, &record, true).await?
                 && !holds_side(host, path, &record, [replaced, Some(&change.to)], matching).await?
         }
-        None => paths.below_local(path).await?,
+        None => paths.local_above(path).await?.is_some(),
     };
     Ok(replaced.then_some(path))
 }
@@ -472,7 +754,7 @@ async fn replaces_local<'c, H: HoldHost>(
 /// Whether `record`, the held State's at `path`, is a local edit of a tracked file whose content
 /// is the content one of `sides` holds there, a file; noted in `matching` where it is. A file added
 /// locally or a link is never compared: an apply that loses nothing keeps both.
-async fn holds_side<H: HoldHost>(
+async fn holds_side<H: LocalContent>(
     host: &H,
     path: &RelativePath,
     record: &Node,
@@ -515,7 +797,7 @@ async fn holds_side<H: HoldHost>(
 /// tracked file holding what the revision holds at its path, `from` being the directory's side
 /// there: removing it loses nothing, as a forced hold removes it, and it goes to `matching`. A
 /// file renamed only in case is one. Only dirty directories are read.
-async fn removal_loses<H: HoldHost>(
+async fn removal_loses<H: LocalContent>(
     (host, paths): (&H, &mut Resolver<'_>),
     (node, record, path): (NodeID, &Node, &RelativePath),
     from: &state::NodeMapping,
@@ -631,7 +913,7 @@ pub async fn report(changes: &[NodeChange]) -> Result<(), StateError> {
         carried.push((size, file));
     }
     stats.discovery.complete.store(true, Ordering::Relaxed);
-    event::LoreEvent::RevisionSyncProgress(LoreRevisionSyncProgressEventData::new(&stats)).send();
+    stats.send_progress();
     for (change, &(size, file)) in changes.iter().zip(&carried) {
         if change.action == FileAction::Delete {
             stats.complete.file_delete.fetch_add(1, Ordering::Relaxed);
@@ -645,14 +927,14 @@ pub async fn report(changes: &[NodeChange]) -> Result<(), StateError> {
         event::LoreEvent::RevisionSyncFile(LoreRevisionSyncFileEventData::new(change, size, file))
             .send();
     }
-    event::LoreEvent::RevisionSyncProgress(LoreRevisionSyncProgressEventData::new(&stats)).send();
+    stats.send_progress();
     Ok(())
 }
 
-/// The change that applies `target` again at `path`, which an incomplete apply changed, from what
-/// `held` holds there now: an add where the path may lack the target's node (`adds_back`), a keep
-/// otherwise, so a path deleted since stays deleted, and a delete where the target holds nothing.
-/// `None` where either side reaches `path` through a link.
+/// The change that applies `target` again at `path`, which an incomplete apply changed or a reset
+/// re-places, from what `held` holds there now: an add where the path may lack the target's node
+/// (`adds_back`), a keep otherwise, so a path deleted since stays deleted, and a delete where the
+/// target holds nothing. `None` where either side reaches `path` through a link.
 async fn replacement(
     held: (&Arc<RepositoryContext>, &Arc<State>),
     target: (&Arc<RepositoryContext>, &Arc<State>),
@@ -681,32 +963,20 @@ async fn side_at(
     (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
     path: &RelativePath,
 ) -> Result<Option<NodeChangeState>, StateError> {
-    let found = state
-        .find_relative_node_link(repository.clone(), ROOT_NODE, path.as_str())
-        .await;
-    let link = match found {
-        Ok(link) if link.revision != state.revision() => return Ok(None),
-        Ok(link) => Some(link),
+    let found = state.locate_node(repository.clone(), path.as_str()).await;
+    let id = match found {
+        Ok(found) => match found.own_node() {
+            Some(id) => Some(id),
+            None => return Ok(None),
+        },
         Err(error) if error.is_node_not_found() => None,
         Err(error) => return Err(error),
     };
-    let absent = NodeChangeState {
-        mapping: state::NodeMapping {
-            repository: repository.clone(),
-            state: state.clone(),
-            path: path.clone(),
-            node: INVALID_NODE,
-        },
-        observed: None,
-        flags: NodeFlags::NoFlags,
-        address: Default::default(),
-        mode: 0,
+    let Some(id) = id else {
+        return Ok(Some(side_of((repository, state), None, path)));
     };
-    let Some(link) = link else {
-        return Ok(Some(absent));
-    };
-    let node = state.node(repository.clone(), link.node).await?;
-    Ok(Some(absent.from_child(link.node, &node, path.clone())))
+    let node = state.node(repository.clone(), id).await?;
+    Ok(Some(side_of((repository, state), Some((id, &node)), path)))
 }
 
 /// The refusal of what a provider holding whole revisions cannot do, `what` phrased as a verb.
@@ -730,9 +1000,23 @@ fn is_local(node: &Node) -> bool {
         || (node.is_dirty() && !node.is_dirty_delete())
 }
 
+/// The content of a provider's local files, which [`check`] compares with what a change replaces
+/// or brings. Paths are spelled as the held State spells them.
+pub trait LocalContent: Sync {
+    /// Whether the local file at `path` holds the content `address`, of `size` bytes, addresses.
+    /// `established` carries what earlier comparisons of the same file settled.
+    fn holds_content(
+        &self,
+        path: &RelativePath,
+        address: Address,
+        size: u64,
+        established: &lore_storage::ContentHashes,
+    ) -> impl Future<Output = Result<bool, FsError>> + Send;
+}
+
 /// What a provider keeps beside the `State` it holds, which [`apply`] changes as it changes the
 /// State. Paths are spelled as the State spells them.
-pub trait HoldHost: Sync {
+pub trait HoldHost: LocalContent {
     /// Removes what the provider keeps below the directory at `path`, which an apply detached
     /// holding nothing local.
     fn remove_tree(&self, path: &RelativePath);
@@ -749,16 +1033,6 @@ pub trait HoldHost: Sync {
         node: NodeID,
         place: (NodeID, u64),
         wanted: &Node,
-    ) -> impl Future<Output = Result<bool, FsError>> + Send;
-
-    /// Whether the local file at `path` holds the content `address`, of `size` bytes, addresses.
-    /// `established` carries what earlier comparisons of the same file settled.
-    fn holds_content(
-        &self,
-        path: &RelativePath,
-        address: Address,
-        size: u64,
-        established: &lore_storage::ContentHashes,
     ) -> impl Future<Output = Result<bool, FsError>> + Send;
 }
 
@@ -794,47 +1068,52 @@ pub enum SwapPhase {
 /// A test's hook into an apply, run at each [`SwapPhase`]; `false` fails the apply there.
 pub type SwapHook = Arc<dyn Fn(SwapPhase) -> BoxFuture<'static, bool> + Send + Sync>;
 
-/// Applies `changes`, the unfiltered diff from the revision the held State `paths` resolves
-/// stands at to the target, to that State in place: removed paths and move sources first,
-/// parents before children, then placed paths the same way, the provider's local content beside
-/// the State changed through `host`. A local change is never lost unless `options` overwrites
-/// local changes: a file or directory holding local content stays where the target removes or
-/// changes it, and a path the revision holds but the State does not, a local deletion, is brought
-/// back only where the target changes the file and `options` keeps no local change. Records each
-/// path it changes in `changed`, true where the next apply should add it back, and the State
-/// reads `paths` made in `reads`. Nothing below a directory it copied is placed again. A
-/// directory at a path of `unsettled`, which an earlier apply that did not complete changed, is
-/// made to match the target whole; each path below it that this changes goes to `reconciled`,
-/// and each local file a forced hold overwrote to `overwritten`. Each local file of `matching`,
-/// which [`check`] found holding what a change replaces or brings, is overwritten or removed as a
-/// forced hold does. `hook`, a test's, runs after each pass and around each copy; `false` fails
-/// the apply there.
+/// Applies `changes`, the unfiltered diff from the revision the held State `paths` resolves stands
+/// at to the target, to that State in place: removed paths and move sources first, parents before
+/// children, then placed paths the same way, the provider's local content beside the State changed
+/// through `host`. A local change is never lost unless `options` overwrites local changes: a file
+/// or directory holding local content stays where the target removes or changes it, and a path the
+/// revision holds but the State does not, a local deletion, is brought back only where the target
+/// changes the file and `options` keeps no local change, or a reset re-places the path. Records
+/// each path it changes in `changed`, true where the next apply should add it back, and the State
+/// reads `paths` made in `reads`. Nothing below a directory it copied is placed again. A directory
+/// at a path of `unsettled`, which an earlier apply that did not complete changed or a reset
+/// re-places, is made to match the target whole; each path below it that this changes goes to
+/// `reconciled`, each local file a forced hold overwrote to `overwritten`, and each local file a
+/// change leaves in place to `kept`. Each local file of
+/// `matching`, which [`check`] found holding what a change replaces or brings, is overwritten or
+/// removed as a forced hold does. `links`, the changes of link nodes the diff noted
+/// ([`state::DiffFlags::NotesLinkNodes`]), each placing a link whole, are applied after `changes`
+/// in each pass. `hook`, a test's, runs after each pass and around each copy; `false` fails the
+/// apply there.
 pub async fn apply<H: HoldHost>(
     (host, paths): (&H, Resolver<'_>),
-    changes: &[NodeChange],
+    (changes, links): (&[NodeChange], &[NodeChange]),
     (options, matching): (HoldOptions, &Matching),
     changed: &mut BTreeMap<String, bool>,
     reads: &mut u64,
-    (unsettled, reconciled, overwritten): (
+    (unsettled, reconciled, overwritten, kept): (
         &BTreeMap<String, bool>,
         &mut Vec<RelativePath>,
         &mut Overwritten,
+        &mut Vec<RelativePath>,
     ),
     hook: Option<SwapHook>,
 ) -> Result<(), StateError> {
     let mut dirs = Directories::new((host, paths), (options, matching), changed, unsettled, hook);
-    let result = apply_passes(&mut dirs, changes).await;
+    let result = apply_passes(&mut dirs, (changes, links)).await;
     *reads = dirs.paths.reads();
     reconciled.append(&mut dirs.reconciled);
     overwritten.append(&mut dirs.overwritten);
+    kept.append(&mut dirs.kept);
     result
 }
 
 async fn apply_passes<H: HoldHost>(
     dirs: &mut Directories<'_, H>,
-    changes: &[NodeChange],
+    (changes, links): (&[NodeChange], &[NodeChange]),
 ) -> Result<(), StateError> {
-    for change in changes {
+    for change in changes.iter().chain(links) {
         let removed = match change.action {
             FileAction::Delete => Some(change.path()),
             FileAction::Move => change.move_source(),
@@ -845,7 +1124,7 @@ async fn apply_passes<H: HoldHost>(
         }
     }
     dirs.phase(SwapPhase::Removed).await?;
-    for change in changes {
+    for change in changes.iter().chain(links) {
         let path = change.path();
         let absent = match change.action {
             FileAction::Delete => continue,
@@ -921,13 +1200,15 @@ struct Directories<'a, H> {
     changed: &'a mut BTreeMap<String, bool>,
     /// The directories this apply attached whole, by path; nothing below them is placed again.
     copied: BTreeSet<String>,
-    /// The paths an earlier apply that did not complete changed; a directory there is made to
-    /// match the target whole.
+    /// The paths an earlier apply that did not complete changed, and those a reset re-places; a
+    /// directory there is made to match the target whole.
     unsettled: &'a BTreeMap<String, bool>,
     /// The paths below such a directory that making it match changed, and the files restored.
     reconciled: Vec<RelativePath>,
     /// The local files a forced hold overwrote.
     overwritten: Overwritten,
+    /// The local files a change left in place.
+    kept: Vec<RelativePath>,
     hook: Option<SwapHook>,
 }
 
@@ -949,25 +1230,21 @@ impl<'a, H: HoldHost> Directories<'a, H> {
             unsettled,
             reconciled: Vec::new(),
             overwritten: Vec::new(),
+            kept: Vec::new(),
             hook,
         }
     }
 
     /// Runs the test hook at `phase`, failing the apply where it answers false.
     async fn phase(&self, phase: SwapPhase) -> Result<(), StateError> {
-        match &self.hook {
-            Some(hook) if !hook(phase).await => Err(StateError::internal(format!(
-                "the swap hook failed the apply at {phase:?}"
-            ))),
-            _ => Ok(()),
-        }
+        run_hook(self.hook.as_ref(), phase).await
     }
 
     /// Whether the local file at `path` is overwritten, or removed, as a forced hold does: where
     /// the hold overwrites local changes, or the file still holds what [`check`] found it holding
     /// what the change replaces or brings, measured again here, so an edit landing since is kept.
     async fn overwrites(&self, path: &RelativePath) -> Result<bool, StateError> {
-        if self.options.overwrite_local {
+        if self.options.overwrites_local() {
             return Ok(true);
         }
         let Some(&(address, size)) = self.matching.get(path.as_str()) else {
@@ -1110,11 +1387,13 @@ impl<'a, H: HoldHost> Directories<'a, H> {
             }
             let wanted = match side
                 .state
-                .find_relative_node_link(side.repository.clone(), ROOT_NODE, at.as_str())
+                .locate_node(side.repository.clone(), at.as_str())
                 .await
             {
-                Ok(link) if link.revision == side.state.revision() => link.node,
-                Ok(_) => return Ok(None),
+                Ok(found) => match found.own_node() {
+                    Some(id) => id,
+                    None => return Ok(None),
+                },
                 Err(error) if error.is_node_not_found() => return Ok(None),
                 Err(error) => return Err(error),
             };
@@ -1208,25 +1487,35 @@ impl<'a, H: HoldHost> Directories<'a, H> {
     }
 
     /// Removes what stands at `path`, unless it holds local content: a file with local content
-    /// stays, and a directory holding some keeps it and loses everything else.
+    /// stays, and a directory holding some keeps it and loses everything else. A reset removes a
+    /// file standing under `path`'s own spelling whatever it holds, a symlink aside.
     async fn remove(&mut self, path: &RelativePath) -> Result<(), StateError> {
         let Some((node, held)) = self.paths.at(path).await? else {
             return Ok(());
         };
-        if Box::pin(self.remove_node(node, held, path)).await? {
+        // A reset removes a file made again under the revision's spelling as it removes an edit
+        // of it; one in another spelling stays, as an ordinary clone keeps it untracked.
+        let whole = self.options.reset_local
+            && held.is_file()
+            && !held.ext_flags().contains(NodeExtFlags::Symlink)
+            && self.paths.spelled(node, path).await.name() == path.name();
+        if Box::pin(self.remove_node(node, held, path, whole)).await? {
             self.paths.note_detached(path);
         }
         Ok(())
     }
 
-    /// Detaches `node`, whose record is `held`, at `path`, and answers true unless it holds
-    /// local content, in which case only the rest of it goes. A directory that is not dirty
-    /// holds none, since local content dirties every ancestor, so nothing below it is read.
+    /// Detaches `node`, whose record is `held`, at `path`, and answers true unless it holds local
+    /// content, in which case only the rest of it goes. Where `whole`, as for a reset placing a
+    /// node of the other kind or a file in the target's spelling, local content goes too: files and
+    /// links added locally, and the directories holding them. A directory that is not dirty holds
+    /// none, since local content dirties every ancestor, so nothing below it is read.
     async fn remove_node(
         &mut self,
         node: NodeID,
         held: Node,
         path: &RelativePath,
+        whole: bool,
     ) -> Result<bool, StateError> {
         let local = is_local(&held);
         if !local {
@@ -1251,12 +1540,16 @@ impl<'a, H: HoldHost> Directories<'a, H> {
                 return Ok(true);
             }
         }
+        if held.is_link() {
+            // A link's subtree is the linked revision's, never children to remove one by one.
+            return Ok(false);
+        }
         if held.is_file() {
             // A forced hold overwrites a local edit of a file the revision holds, never a file
             // added locally, which an ordinary clone keeps too.
             if !(local
-                && !held.is_dirty_add()
-                && !held.ext_flags().contains(NodeExtFlags::Symlink)
+                && (whole
+                    || (!held.is_dirty_add() && !held.ext_flags().contains(NodeExtFlags::Symlink)))
                 && self.overwrites(path).await?)
             {
                 return Ok(false);
@@ -1295,9 +1588,17 @@ impl<'a, H: HoldHost> Directories<'a, H> {
                 .node_name_clone(self.paths.repository.clone(), child)
                 .await?;
             let child_path = path.join(&name);
-            kept |= !Box::pin(self.remove_node(child, child_node, &child_path)).await?;
+            // A reset removes a file it re-places, a tracked file made again, as it removes an
+            // edit of it.
+            let child_whole = whole
+                || (self.options.reset_local
+                    && child_node.is_file()
+                    && !child_node.ext_flags().contains(NodeExtFlags::Symlink)
+                    && self.unsettled.contains_key(child_path.as_str()));
+            kept |=
+                !Box::pin(self.remove_node(child, child_node, &child_path, child_whole)).await?;
         }
-        if kept || held.ext_flags().contains(NodeExtFlags::LocalContent) {
+        if kept || (!whole && held.ext_flags().contains(NodeExtFlags::LocalContent)) {
             return Ok(false);
         }
         let spelled = self.paths.spelled(node, path).await;
@@ -1317,13 +1618,15 @@ impl<'a, H: HoldHost> Directories<'a, H> {
     }
 
     /// Sets what stands at `path` in directory `parent` to `wanted`, node `side.node` of
-    /// `side.state`. A file of either side holding local content stays as it is, unless the
-    /// hold overwrites local changes, which gives a local file the target's content. A tracked
-    /// file takes the target's content in place, and a node of another kind is replaced by a
-    /// copy. Where nothing stands, the path is added where the change adds it or restores it
-    /// (`absent`): a path the revision holds and the State does not is a local deletion, which
-    /// only a change of the file restores. A directory the change adds over a directory takes
-    /// whatever of the target's subtree it lacks.
+    /// `side.state`. A file of either side holding local content stays as it is, unless the hold
+    /// overwrites local changes, which gives a local file the target's content. A tracked file
+    /// takes the target's content in place, and a node of another kind is replaced by a copy. A
+    /// reset also gives a local file the target's spelling, and removes a node of the other kind
+    /// whole, local content included. Where nothing stands, the path is added where the change adds
+    /// it or restores it (`absent`): a path the revision holds and the State does not is a local
+    /// deletion, which only a change of the file restores. A directory the change adds over a
+    /// directory takes whatever of the target's subtree it lacks. A link stays where the target
+    /// holds the same link, and is replaced by a copy, or replaces what stands, otherwise.
     async fn place(
         &mut self,
         parent: NodeID,
@@ -1346,9 +1649,18 @@ impl<'a, H: HoldHost> Directories<'a, H> {
             }
             return Ok(());
         };
-        // Measured before the match, whose guards cannot wait.
+        // Measured before the match, whose guards cannot wait: whether a local file is
+        // overwritten, and then how the State spells it.
         let overwrite =
             held.is_file() && wanted.is_file() && is_local(&held) && self.overwrites(path).await?;
+        let spelled = match overwrite {
+            true => Some(self.paths.spelled(existing, path).await),
+            false => None,
+        };
+        let link = held.is_link() || wanted.is_link();
+        if link && same_link(&held, wanted) {
+            return Ok(());
+        }
         match (held.is_file(), wanted.is_file()) {
             (true, true) if !is_local(&held) => {
                 self.record(path, false);
@@ -1370,8 +1682,12 @@ impl<'a, H: HoldHost> Directories<'a, H> {
                     )
                     .await
                 {
+                    Ok(true) => return Ok(()),
                     // Made local meanwhile: local content stays.
-                    Ok(_) => return Ok(()),
+                    Ok(false) => {
+                        self.kept.push(path.clone());
+                        return Ok(());
+                    }
                     Err(error) => error,
                 };
                 if !self.paths.node(existing).await?.is_discarded() {
@@ -1384,10 +1700,27 @@ impl<'a, H: HoldHost> Directories<'a, H> {
                 }
                 Ok(())
             }
+            (true, true)
+                if self.options.reset_local
+                    && spelled
+                        .as_ref()
+                        .is_some_and(|spelled| spelled.name() != name) =>
+            {
+                // A reset gives the file the target's spelling too, as an ordinary clone's does,
+                // over a file added locally as well; a symlink stays.
+                let whole = !held.ext_flags().contains(NodeExtFlags::Symlink);
+                if Box::pin(self.remove_node(existing, held, path, whole)).await? {
+                    self.paths.note_detached(path);
+                    if let Some(node) = self.copy(parent, path, wanted, side).await? {
+                        self.paths.note_attached(path, node, wanted.is_directory());
+                    }
+                }
+                Ok(())
+            }
             (true, true) if overwrite => {
                 self.record(path, false);
                 self.phase(SwapPhase::Modify).await?;
-                let spelled = self.paths.spelled(existing, path).await;
+                let spelled = spelled.unwrap_or_else(|| path.clone());
                 let overwritten = self
                     .host
                     .overwrite_local(&spelled, existing, (parent, held.name_hash), wanted)
@@ -1402,12 +1735,17 @@ impl<'a, H: HoldHost> Directories<'a, H> {
                 }
                 Ok(())
             }
-            (false, false) if added || exact => {
+            (false, false) if !link && (added || exact) => {
                 Box::pin(fill_in(self, existing, side, path, exact)).await
             }
-            (true, true) | (false, false) => Ok(()),
+            (true, true) => {
+                self.kept.push(path.clone());
+                Ok(())
+            }
+            (false, false) if !link => Ok(()),
             _ => {
-                if Box::pin(self.remove_node(existing, held, path)).await? {
+                let whole = self.options.reset_local;
+                if Box::pin(self.remove_node(existing, held, path, whole)).await? {
                     self.paths.note_detached(path);
                     if let Some(node) = self.copy(parent, path, wanted, side).await? {
                         self.paths.note_attached(path, node, wanted.is_directory());
@@ -1464,12 +1802,12 @@ impl Resolver<'_> {
     }
 }
 
-/// Adds to directory `dir`, at `path`, whatever of `side`'s directory it lacks, descending into
-/// the directories both hold. Where `exact`, it also makes what both hold match `side`: a child
-/// `side` lacks goes unless it holds local content, a file takes `side`'s content unless it
-/// holds local content, and a child of the other kind is replaced; each path so changed is
-/// noted in `reconciled`. A child a served removal takes while its content is replaced is absent,
-/// as where nothing stood.
+/// Adds to directory `dir`, at `path`, whatever of `side`'s directory it lacks, descending into the
+/// directories both hold. Where `exact`, it also makes what both hold match `side`: a child `side`
+/// lacks goes unless it holds local content, a file takes `side`'s content unless it holds local
+/// content, a link stays where `side` holds the same link, and a child of the other kind, or
+/// another link, is replaced; each path so changed is noted in `reconciled`. A child a served
+/// removal takes while its content is replaced is absent, as where nothing stood.
 async fn fill_in<H: HoldHost>(
     dirs: &mut Directories<'_, H>,
     dir: NodeID,
@@ -1517,23 +1855,24 @@ async fn fill_in<H: HoldHost>(
         };
         let existing = held[at].1;
         // The record read in a block, so no later await holds it.
-        let (existing_directory, keeps_content) = {
+        let (existing_type, keeps_content, kept_link) = {
             let existing_node = dirs.paths.node(existing).await?;
             (
-                existing_node.is_directory(),
+                existing_node.node_type(),
                 is_local(&existing_node)
                     || (existing_node.address.hash == wanted.address.hash
                         && existing_node.mode == wanted.mode),
+                same_link(&existing_node, &wanted),
             )
         };
-        match (existing_directory, wanted.is_directory()) {
-            (true, true) => {
+        match (existing_type, wanted.node_type()) {
+            (LoreNodeType::Directory, LoreNodeType::Directory) => {
                 let child_path =
                     path.join(&from.node_name_clone(from_repository.clone(), child).await?);
                 Box::pin(fill_in(dirs, existing, &child_side, &child_path, exact)).await?;
             }
-            _ if !exact => {}
-            (false, false) => {
+            _ if !exact || kept_link => {}
+            (LoreNodeType::File, LoreNodeType::File) => {
                 if keeps_content {
                     continue;
                 }
@@ -1580,7 +1919,7 @@ async fn fill_in<H: HoldHost>(
                     path.join(&from.node_name_clone(from_repository.clone(), child).await?);
                 // Read again, as the record read above is not held this far.
                 let existing_node = dirs.paths.node(existing).await?;
-                if Box::pin(dirs.remove_node(existing, existing_node, &child_path)).await? {
+                if Box::pin(dirs.remove_node(existing, existing_node, &child_path, false)).await? {
                     dirs.copy(dir, &child_path, &wanted, &child_side).await?;
                 }
                 dirs.reconciled.push(child_path);
@@ -1605,7 +1944,7 @@ async fn fill_in<H: HoldHost>(
             .node_name_clone(dirs.paths.repository.clone(), node)
             .await?;
         let child_path = path.join(&name);
-        Box::pin(dirs.remove_node(node, record, &child_path)).await?;
+        Box::pin(dirs.remove_node(node, record, &child_path, false)).await?;
         dirs.reconciled.push(child_path);
     }
     Ok(())
@@ -1663,19 +2002,29 @@ async fn copy_subtree<H: HoldHost>(
     Ok(Copied::Attached(attached))
 }
 
-/// Adds below `build`'s root, a copy of node `side.node` of `side.state`, a copy of every node
-/// below that one.
+/// [`fill_with`] for an apply, which runs its test hook and counts its reads.
 async fn fill<H: HoldHost>(
     dirs: &mut Directories<'_, H>,
     build: &mut TreeBuild<'_>,
     side: &state::NodeMapping,
 ) -> Result<(), StateError> {
+    fill_with(build, side, (dirs.hook.as_ref(), &mut dirs.paths.reads)).await
+}
+
+/// Adds below `build`'s root, a copy of node `side.node` of `side.state`, a copy of every node
+/// below that one. Before it reads each, runs `hook`, where given, at [`SwapPhase::Fill`], and
+/// counts the read in `reads`.
+async fn fill_with(
+    build: &mut TreeBuild<'_>,
+    side: &state::NodeMapping,
+    (hook, reads): (Option<&SwapHook>, &mut u64),
+) -> Result<(), StateError> {
     let mut pending = vec![(build.root(), side.node)];
     let (from, from_repository) = (&side.state, &side.repository);
     while let Some((into, source)) = pending.pop() {
         for child in from.node_children(from_repository.clone(), source).await? {
-            dirs.phase(SwapPhase::Fill).await?;
-            dirs.paths.reads += 1;
+            run_hook(hook, SwapPhase::Fill).await?;
+            *reads += 1;
             let child_name = from.node_name_clone(from_repository.clone(), child).await?;
             // The record read in a block, so no later await holds it.
             let (copy, directory) = {
@@ -1691,21 +2040,42 @@ async fn fill<H: HoldHost>(
     Ok(())
 }
 
+/// Runs the test hook `hook`, where given, at `phase`, failing the apply where it answers false.
+async fn run_hook(hook: Option<&SwapHook>, phase: SwapPhase) -> Result<(), StateError> {
+    match hook {
+        Some(hook) if !hook(phase).await => Err(StateError::internal(format!(
+            "the swap hook failed the apply at {phase:?}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The error of an attach that answered nothing, which only an attach that may not load can.
 fn unloaded_attach() -> StateError {
     StateError::internal("an attach that may load found nothing to load")
 }
 
-/// A node holding what `node` holds: its kind, mode, size and address.
+/// A node holding what `node` holds: its kind, mode, size and address, and the subtree a link
+/// mounts.
 fn copy_of(node: &Node) -> Node {
-    Node {
-        flags: node.flags & NodeFlags::File.bits(),
+    let mut copy = Node {
+        flags: node.flags & (NodeFlags::File | NodeFlags::Link).bits(),
         mode: node.mode,
         size: node.size,
         address: node.address,
         name_hash: node.name_hash,
         ..Node::default()
-    }
+    };
+    copy.take_mount_source(node);
+    copy
+}
+
+/// Whether `held` and `wanted` are links mounting the same subtree of the same revision.
+fn same_link(held: &Node, wanted: &Node) -> bool {
+    held.is_link()
+        && wanted.is_link()
+        && held.address == wanted.address
+        && held.mounts_same_source(wanted)
 }
 
 /// Detaches `node` when it is as `when` asks, decided under the locks the detach takes, and

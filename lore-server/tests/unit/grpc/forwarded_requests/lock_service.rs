@@ -54,6 +54,27 @@ async fn forwarded_response_is_bounded_while_decoding() {
                 }],
             }))
         }
+
+        async fn lock(
+            &self,
+            _request: Request<lock::LockRequest>,
+        ) -> Result<tonic::Response<lock::LockResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("lock"))
+        }
+
+        async fn status(
+            &self,
+            _request: Request<lock::StatusRequest>,
+        ) -> Result<tonic::Response<lock::StatusResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("status"))
+        }
+
+        async fn unlock(
+            &self,
+            _request: Request<lock::ForwardedUnlockRequest>,
+        ) -> Result<tonic::Response<lock::UnlockResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unlock"))
+        }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

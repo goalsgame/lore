@@ -7,21 +7,26 @@ use lore_error_set::prelude::*;
 
 use super::execution_context;
 use crate::branch;
+use crate::branch::CreateScope;
 use crate::errors::*;
-use crate::event::EventError;
-use crate::interface::LoreError;
 use crate::layer;
 use crate::lore::BranchId;
 use crate::lore::Context;
 use crate::lore_debug;
 use crate::lore_info;
+use crate::repository::BranchSwitchOptions;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::scope;
+use crate::scope::Scope;
+use crate::scope::ScopeId;
 use crate::state::State;
 use crate::util;
 
 #[error_set]
 pub enum CreateError {
+    Cancelled,
+    LinkPinsDiverge,
     NodeNotFound,
     LinkNotFound,
     NotFound,
@@ -68,42 +73,31 @@ pub enum CreateError {
     MissingIdentity,
 }
 
-impl EventError for CreateError {
-    fn translated(&self) -> LoreError {
-        match self {
-            CreateError::Disconnected(_) => LoreError::Connection,
-            CreateError::SlowDown(_) => LoreError::SlowDown,
-            CreateError::Oversized(_) => LoreError::Oversized,
-            CreateError::FileNotFound(_) => LoreError::FileNotFound,
-            CreateError::NotFound(_)
-            | CreateError::BranchNotFound(_)
-            | CreateError::RevisionNotFound(_)
-            | CreateError::LayerNotFound(_) => LoreError::NotFound,
-            CreateError::AddressNotFound(_) => LoreError::AddressNotFound,
-            CreateError::PayloadNotFound(_) => LoreError::PayloadNotFound,
-            CreateError::InvalidPath(_) | CreateError::InvalidArguments(_) => {
-                LoreError::InvalidArguments
-            }
-            CreateError::BranchAlreadyExists(_) => LoreError::AlreadyExists,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Creates the branch `branch` off the instance's current branch and makes it current. Where
 /// [`branch::create_at`] fails with [`BranchAlreadyExists`], so does the create, unless `force`
 /// replaces the branch. Its refusals and [`InvalidArguments`] are forwarded, and its other failures
-/// are reported as `Internal`; the create a forced replace retries forwards every failure.
+/// are reported as `Internal`; the create a forced replace retries forwards every failure. A
+/// restored branch is switched to, at the revision it left off at.
+///
+/// Where `scope` names a scope, by ID or by name, the remote looks it up
+/// ([`scope::remote::resolve`]) before anything is written, and the branch's local metadata records
+/// its ID, which the push that creates or restores the branch on the remote names, a restored
+/// branch included. A scope the remote doesn't hold, or a name that names no live scope, fails with
+/// `NotFound`, and an archived scope named by ID with [`InvalidArguments`]. Without `scope`, a new
+/// branch records none, and the remote has it inherit its scope, and a restored branch keeps its
+/// scope. A create that doesn't restore a branch sends
+/// [`LoreEvent::BranchScope`](crate::event::LoreEvent::BranchScope) once the branch is created: the
+/// named scope, or the one the branch inherits as the local store knows it, as
+/// [`branch::scope_report::report_scope`] reports it, which sends nothing where the local store
+/// fails to read it.
+#[allow(clippy::too_many_arguments)]
 pub async fn create(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     branch: String,
     branch_id: Option<BranchId>,
     category: String,
+    scope: Option<&str>,
     force: bool,
 ) -> Result<(), CreateError> {
     let (current_revision, current_branch) = crate::instance::load_current_anchor(&repository)
@@ -116,21 +110,27 @@ pub async fn create(
         ));
     }
 
+    let (scope_id, scope_name, inherited) = match scope {
+        Some(scope) => {
+            let named = Box::pin(named_scope(&repository, scope)).await?;
+            (named.id, named.name, false)
+        }
+        None => (ScopeId::default(), String::new(), true),
+    };
+
     let branch_id = branch_id.unwrap_or_else(|| Context::from(uuid::Uuid::now_v7()));
     let user_id = execution_context().user_id().await;
     let dry_run = execution_context().globals().dry_run();
 
-    // Gather the parent branch stack
     let parent_metadata = branch::metadata(repository.clone(), current_branch)
         .await
         .forward::<CreateError>("loading parent branch metadata")?;
-    let mut stack = branch::stack(&parent_metadata);
-    stack.insert(
-        0,
+    let stack = branch::child_stack(
         BranchPoint {
             branch: current_branch,
             revision: current_revision,
         },
+        &parent_metadata,
     );
 
     // Create the branch
@@ -143,6 +143,7 @@ pub async fn create(
         user_id.as_str(),
         util::time::timestamp(),
         stack.clone(),
+        create_scope(inherited, scope_id),
         dry_run,
         true, /* Create linked repositories branches */
     )
@@ -210,7 +211,8 @@ pub async fn create(
                             category.as_str(),
                             user_id.as_str(),
                             util::time::timestamp(),
-                            stack,
+                            stack.clone(),
+                            create_scope(inherited, scope_id),
                             false,
                             true, /* Create linked repositories branches */
                         )
@@ -264,9 +266,25 @@ pub async fn create(
     )
     .await?;
 
-    // Linked branches can move the new branch past the current revision, and the working copy
-    // stands on the branch's head.
+    let restored = created.as_ref().is_some_and(|created| created.restored);
+    // Linked branches can move the new branch past the current revision.
     let (head, staged) = match created {
+        Some(created) if created.restored && !dry_run => {
+            // A restore is rare, so the switch is boxed rather than held by every create.
+            return Box::pin(crate::repository::branch_switch(
+                repository.clone(),
+                token,
+                branch.clone(),
+                BranchSwitchOptions::default(),
+            ))
+            .await
+            .map(|_| ())
+            .forward_any_with::<CreateError, _>(|| {
+                format!(
+                    "switching to the restored branch, which `lore branch switch {branch}` retries"
+                )
+            });
+        }
         Some(created) if !created.head.is_zero() => (created.head, created.staged),
         _ => (current_revision, None),
     };
@@ -284,7 +302,53 @@ pub async fn create(
         .await
         .forward::<CreateError>("storing current anchor")?;
 
+    if !restored {
+        if inherited {
+            branch::scope_report::report_scope(&repository, branch_id, None, &stack).await;
+        } else {
+            branch::scope_report::send_branch_scope(
+                &repository,
+                branch_id,
+                scope_id,
+                &scope_name,
+                false,
+            );
+        }
+    }
     Ok(())
+}
+
+/// The live scope `scope` names, by ID or by name, as the remote answers it
+/// ([`scope::remote::resolve`]). An archived scope, which only its ID names, fails with
+/// [`InvalidArguments`]: a branch inherits an archived scope, and no create names one.
+///
+/// Boxed by its caller, since a create that names a scope is the rare one.
+async fn named_scope(
+    repository: &Arc<RepositoryContext>,
+    scope: &str,
+) -> Result<Scope, CreateError> {
+    let named = scope::remote::resolve(repository, scope)
+        .await
+        .forward_any::<CreateError>("looking up the scope the branch is created in")?;
+    if named.archived {
+        return Err(CreateError::from(InvalidArguments {
+            reason: format!(
+                "scope {} is archived, and a branch can't be created in it",
+                named.id
+            ),
+        }));
+    }
+    Ok(named)
+}
+
+/// The scope a create gives the branch: `scope`, the scope it names, unless the branch
+/// `inherited` its scope, which names none.
+fn create_scope(inherited: bool, scope: ScopeId) -> CreateScope {
+    if inherited {
+        CreateScope::Inherited(None)
+    } else {
+        CreateScope::Named(Some(scope))
+    }
 }
 
 async fn layer_branch_create(
@@ -321,13 +385,12 @@ async fn layer_branch_create(
         let parent_metadata = branch::metadata(repository.clone(), current_branch)
             .await
             .forward::<CreateError>("loading layer parent branch metadata")?;
-        let mut stack = branch::stack(&parent_metadata);
-        stack.insert(
-            0,
+        let stack = branch::child_stack(
             BranchPoint {
                 branch: current_branch,
                 revision: current_revision.revision(),
             },
+            &parent_metadata,
         );
 
         match branch::create(

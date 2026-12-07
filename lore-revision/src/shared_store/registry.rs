@@ -16,6 +16,7 @@ use crate::repository::create_immutable_store_at_path;
 use crate::repository::create_mutable_store_at_path;
 use crate::shared_store::SHARED_STORE_DIR;
 use crate::shared_store::SHARED_STORES_DIR;
+use crate::state::allow_all_repositories;
 use crate::util::config::SaveableConfig;
 
 #[error_set]
@@ -67,6 +68,11 @@ impl SharedStoreRegistryEntry {
         &self.path
     }
 
+    /// The directory of this shared store's stores.
+    pub fn store_dir(&self) -> PathBuf {
+        Path::new(&self.path).join(SHARED_STORE_DIR)
+    }
+
     /// A context on the zero repository over this shared store's stores, which it claims for
     /// its lifetime as a command does.
     ///
@@ -76,7 +82,7 @@ impl SharedStoreRegistryEntry {
     pub async fn create_null_repository_context(
         &self,
     ) -> Result<Arc<RepositoryContext>, RepositoryError> {
-        let path_buf = PathBuf::from(&self.path).join(SHARED_STORE_DIR);
+        let path_buf = self.store_dir();
         let (immutable_store, opening) = create_immutable_store_at_path(
             path_buf.clone(),
             ImmutableStoreCreateOptions::none(),
@@ -89,9 +95,22 @@ impl SharedStoreRegistryEntry {
             })
             .await?;
         Ok(Arc::new(
-            RepositoryContext::new_null_context(immutable_store, mutable_store)
-                .with_store_hold(stores),
+            RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            )
+            .with_store_hold(stores),
         ))
+    }
+
+    /// The entry of the shared store in the directory `dir`, which holds its `shared_store`
+    /// directory, with no remote named.
+    pub fn in_directory(dir: String) -> SharedStoreRegistryEntry {
+        SharedStoreRegistryEntry {
+            remote_url: String::new(),
+            path: dir,
+        }
     }
 }
 

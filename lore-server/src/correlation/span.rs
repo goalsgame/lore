@@ -22,7 +22,7 @@ pub struct MakeCorrelationIdSpan;
 impl<B> MakeSpan<B> for MakeCorrelationIdSpan {
     fn make_span(&mut self, request: &http::Request<B>) -> Span {
         let correlation_id = extract_correlation_id(request);
-        let span = info_span!(SPAN_NAME, {CORRELATION_ID} = correlation_id, method = %request.method(), uri = %request.uri());
+        let span = info_span!(SPAN_NAME, {CORRELATION_ID} = correlation_id, method = %request.method(), uri = %request.uri().path());
         if !span.is_disabled() {
             let _ = span.set_parent(remote_context(request.headers()));
         }

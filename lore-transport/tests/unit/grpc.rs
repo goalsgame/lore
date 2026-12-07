@@ -5,13 +5,17 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use lore_base::error::AddressNotFound;
+use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
+use lore_transport::error::branch_push_error;
+use lore_transport::error::repository_rename_error;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Status;
 use tonic::service::Routes;
 use tower::ServiceBuilder;
 
 mod environment_client;
+mod repository_client;
 mod revision_client;
 mod storage_client;
 
@@ -192,7 +196,7 @@ async fn a_request_does_not_hold_its_rebuild() {
 
     let request = with_reconnect(
         &connection,
-        || async { Ok(()) },
+        || async { Ok::<(), ProtocolError>(()) },
         |_| async {
             let state = [0u8; 4096];
             tokio::task::yield_now().await;
@@ -269,6 +273,19 @@ fn a_refusal_keeps_the_remotes_reason_on_its_trace() {
     }
 }
 
+/// A slow down keeps the remote's reason on its trace, as a refusal does.
+#[test]
+fn a_slow_down_keeps_the_remotes_reason_on_its_trace() {
+    let error = ProtocolError::from(Status::resource_exhausted("use branch info"));
+    assert!(error.is_slow_down(), "{error:?}");
+    assert!(
+        error.trace().locations().iter().any(|location| location
+            .context()
+            .is_some_and(|context| context.contains("use branch info"))),
+        "{error:?}"
+    );
+}
+
 /// A refusal the remote gives no reason for adds no context to the trace.
 #[test]
 fn a_refusal_without_a_reason_adds_no_context() {
@@ -309,6 +326,94 @@ fn a_failed_precondition_without_details_is_not_an_address() {
     assert!(error.is_internal(), "{error:?}");
 }
 
+/// A branch push the remote refuses as not a fast-forward, or as a fast-forward merge that
+/// conflicts, and marks so, is `BranchAdvanced`. One it refuses for a missing fragment names the
+/// fragment, and another status maps as any call's does.
+#[test]
+fn a_refused_branch_push_is_branch_advanced() {
+    let refused = branch_push_error(branch_advanced_status(
+        Hash::from([3; 32]),
+        "Branch push is not a fast-forward",
+    ));
+    let missing = branch_push_error(Status::from(ProtocolError::from(missing_address())));
+    let unavailable = branch_push_error(Status::unavailable("restarting"));
+
+    assert!(
+        refused.is_branch_advanced()
+            && missing.is_address_not_found()
+            && unavailable.is_disconnected(),
+        "{refused:?}; {missing:?}; {unavailable:?}"
+    );
+}
+
+/// A branch push refused with `FAILED_PRECONDITION` and no mark, as a pre-push hook or an older
+/// Lore Server refuses it, is no `BranchAdvanced`.
+#[test]
+fn an_unmarked_refusal_of_a_branch_push_is_internal() {
+    let refused = branch_push_error(Status::failed_precondition("refused by a hook"));
+
+    assert!(refused.is_internal(), "{refused:?}");
+}
+
+fn rename_error(status: Status) -> lore_transport::error::RepositoryRenameError {
+    repository_rename_error(status, lore_base::types::RepositoryId::default())
+}
+
+/// A remote without the rename RPC, or whose registry has no rename, answers `UNIMPLEMENTED`,
+/// which is `NotSupported`.
+#[test]
+fn an_unimplemented_rename_is_not_supported() {
+    let error = rename_error(Status::unimplemented("no rename"));
+
+    assert!(error.is_not_supported(), "{error:?}");
+}
+
+/// A name the remote refuses is `InvalidArguments`.
+#[test]
+fn a_refused_name_is_invalid_arguments() {
+    let error = rename_error(Status::invalid_argument("the name is reserved"));
+
+    assert!(error.is_invalid_arguments(), "{error:?}");
+}
+
+/// A rename the remote can have stopped after its checks passed, `ABORTED` for a concurrent
+/// change, `INTERNAL` for a failed store write, and `CANCELLED` or `DEADLINE_EXCEEDED` for a
+/// stopped handler, is `RepositoryRenameIncomplete`, naming the repository by its ID.
+#[test]
+fn a_rename_stopped_after_its_checks_is_incomplete() {
+    let id = lore_base::types::RepositoryId::from([7; 16]);
+    for status in [
+        Status::aborted("the name changed"),
+        Status::internal("store write failed"),
+        Status::cancelled("handler timeout"),
+        Status::deadline_exceeded("deadline"),
+    ] {
+        let error = repository_rename_error(status, id);
+
+        assert!(
+            matches!(
+                &error,
+                lore_transport::error::RepositoryRenameError::RepositoryRenameIncomplete(incomplete)
+                    if incomplete.repository == id.to_string()
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+/// A rename refused before any change maps as any call's refusal does.
+#[test]
+fn a_refused_rename_maps_as_any_call() {
+    let missing = rename_error(Status::not_found("no such repository"));
+    let denied = rename_error(Status::permission_denied("not an administrator"));
+    let unavailable = rename_error(Status::unavailable("restarting"));
+
+    assert!(
+        missing.is_not_found() && denied.is_not_authorized() && unavailable.is_disconnected(),
+        "{missing:?}; {denied:?}; {unavailable:?}"
+    );
+}
+
 /// Details of any other length are not guessed at.
 #[test]
 fn details_of_another_length_are_not_read_as_an_address() {
@@ -320,4 +425,41 @@ fn details_of_another_length_are_not_read_as_an_address() {
 
     let error = ProtocolError::from(status);
     assert!(error.is_internal(), "{error:?}");
+}
+
+fn authorization_header(auth: GRPCAuth) -> Option<String> {
+    let mut interceptor = AuthnInterceptor {
+        auth: std::sync::Arc::new(parking_lot::RwLock::new(auth)),
+    };
+    let request = tonic::service::Interceptor::call(&mut interceptor, tonic::Request::new(()))
+        .expect("the interceptor accepts the request");
+    request
+        .metadata()
+        .get("authorization")
+        .map(|value| value.to_str().expect("an ASCII header").to_string())
+}
+
+/// The repository service sends the authentication token, and the authorization token when there
+/// is none: a caller that supplied only an access token presents it.
+#[test]
+fn the_authn_interceptor_falls_back_to_the_authorization_token() {
+    let both = GRPCAuth {
+        authentication_token: "identity".to_string(),
+        authorization_token: "access".to_string(),
+        ..Default::default()
+    };
+    let access_only = GRPCAuth {
+        authorization_token: "access".to_string(),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        authorization_header(both).as_deref(),
+        Some("Bearer identity")
+    );
+    assert_eq!(
+        authorization_header(access_only).as_deref(),
+        Some("Bearer access")
+    );
+    assert_eq!(authorization_header(GRPCAuth::default()), None);
 }

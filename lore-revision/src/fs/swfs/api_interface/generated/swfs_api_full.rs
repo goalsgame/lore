@@ -12,6 +12,7 @@ pub const SWFS_MAX_PATH: u32 = 32768;
 pub const SWFS_MAX_FILENAME_UTF16: u32 = 255;
 pub const SWFS_MAX_FILENAME_LENGTH: u32 = 765;
 pub const SWFS_BUFF_ALIGN_LG2: u32 = 16;
+pub const SWFS_STORAGE_RETRY_FOREVER: u32 = 4294967295;
 pub const SWFS_MIN_COMMIT_LG2: u32 = 16;
 pub const SWFS_MAX_COMMIT_LG2: u32 = 30;
 pub type swfs_ubyte = ::std::os::raw::c_uchar;
@@ -49,6 +50,9 @@ pub const SWFSNodeModFlag_BlockReserve: swfs_u32 = 8192;
 pub const SWFSNodeModFlag_BlockAlloc: swfs_u32 = 16384;
 pub const SWFSNodeModFlag_ChangedWhileFrozen: swfs_u32 = 32768;
 pub const SWFSNodeModFlag_DontFreeze: swfs_u32 = 32768;
+pub const SWFSThawFlag_NotInSource: swfs_u32 = 65536;
+pub const SWFSThawFlag_InSource: swfs_u32 = 131072;
+pub const SWFSThawFlag_WithOrigin: swfs_u32 = 262144;
 pub const SWFSLogFlag_EventWrite: swfs_u32 = 1;
 pub const SWFSLogFlag_EventRead: swfs_u32 = 2;
 pub const SWFSLogFlag_ModifyNode: swfs_u32 = 4;
@@ -88,10 +92,11 @@ pub struct SWFSFile {
     pub file_index: swfs_u32,
     pub mod_flags: swfs_u32,
     pub next: *mut SWFSFile,
+    pub source_path: *mut swfs_utf8,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of SWFSFile"][::std::mem::size_of::<SWFSFile>() - 56usize];
+    ["Size of SWFSFile"][::std::mem::size_of::<SWFSFile>() - 64usize];
     ["Alignment of SWFSFile"][::std::mem::align_of::<SWFSFile>() - 8usize];
     ["Offset of field: SWFSFile::path"][::std::mem::offset_of!(SWFSFile, path) - 0usize];
     ["Offset of field: SWFSFile::finfo"][::std::mem::offset_of!(SWFSFile, finfo) - 8usize];
@@ -99,6 +104,8 @@ const _: () = {
         [::std::mem::offset_of!(SWFSFile, file_index) - 40usize];
     ["Offset of field: SWFSFile::mod_flags"][::std::mem::offset_of!(SWFSFile, mod_flags) - 44usize];
     ["Offset of field: SWFSFile::next"][::std::mem::offset_of!(SWFSFile, next) - 48usize];
+    ["Offset of field: SWFSFile::source_path"]
+        [::std::mem::offset_of!(SWFSFile, source_path) - 56usize];
 };
 pub type SWFSReadFileFn = ::std::option::Option<
     unsafe extern "C" fn(
@@ -119,6 +126,37 @@ pub type SWFSErrorCallbackFn = ::std::option::Option<
         src_line_num: ::std::os::raw::c_int,
         error_msg: *const ::std::os::raw::c_char,
     ) -> bool,
+>;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SWFSReadRequest {
+    pub file: *mut SWFSFile,
+    pub out_buffer: *mut ::std::os::raw::c_void,
+    pub read_offset: swfs_u64,
+    pub num_bytes_to_read: swfs_u64,
+    pub num_bytes_read: swfs_u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SWFSReadRequest"][::std::mem::size_of::<SWFSReadRequest>() - 40usize];
+    ["Alignment of SWFSReadRequest"][::std::mem::align_of::<SWFSReadRequest>() - 8usize];
+    ["Offset of field: SWFSReadRequest::file"]
+        [::std::mem::offset_of!(SWFSReadRequest, file) - 0usize];
+    ["Offset of field: SWFSReadRequest::out_buffer"]
+        [::std::mem::offset_of!(SWFSReadRequest, out_buffer) - 8usize];
+    ["Offset of field: SWFSReadRequest::read_offset"]
+        [::std::mem::offset_of!(SWFSReadRequest, read_offset) - 16usize];
+    ["Offset of field: SWFSReadRequest::num_bytes_to_read"]
+        [::std::mem::offset_of!(SWFSReadRequest, num_bytes_to_read) - 24usize];
+    ["Offset of field: SWFSReadRequest::num_bytes_read"]
+        [::std::mem::offset_of!(SWFSReadRequest, num_bytes_read) - 32usize];
+};
+pub type SWFSReadFilesFn = ::std::option::Option<
+    unsafe extern "C" fn(
+        swfs_handle: SWFSHandle,
+        requests: *mut SWFSReadRequest,
+        num_requests: swfs_u32,
+    ),
 >;
 pub type SWFSNotifyWrite =
     ::std::option::Option<unsafe extern "C" fn(swfs_handle: SWFSHandle, swfs_file: *mut SWFSFile)>;
@@ -158,6 +196,158 @@ const _: () = {
         [::std::mem::offset_of!(SWFSCallbacks, notify_move) - 40usize];
     ["Offset of field: SWFSCallbacks::notify_delete"]
         [::std::mem::offset_of!(SWFSCallbacks, notify_delete) - 48usize];
+};
+pub const SWFSStorageMode_Enum_SWFSStorageMode_Blocks: SWFSStorageMode_Enum = 0;
+pub const SWFSStorageMode_Enum_SWFSStorageMode_Files: SWFSStorageMode_Enum = 1;
+pub type SWFSStorageMode_Enum = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SWFSStorage {
+    pub mode: SWFSStorageMode_Enum,
+    pub user_data: *mut ::std::os::raw::c_void,
+    pub __bindgen_anon_1: SWFSStorage__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union SWFSStorage__bindgen_ty_1 {
+    pub block: SWFSStorage__bindgen_ty_1__bindgen_ty_1,
+    pub file: SWFSStorage__bindgen_ty_1__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SWFSStorage__bindgen_ty_1__bindgen_ty_1 {
+    pub read: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            offset: swfs_u64,
+            buff: *mut ::std::os::raw::c_void,
+            num_bytes: swfs_u32,
+        ) -> bool,
+    >,
+    pub write: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            offset: swfs_u64,
+            buff: *const ::std::os::raw::c_void,
+            num_bytes: swfs_u32,
+        ) -> bool,
+    >,
+    pub flush: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+        ) -> bool,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SWFSStorage__bindgen_ty_1__bindgen_ty_1"]
+        [::std::mem::size_of::<SWFSStorage__bindgen_ty_1__bindgen_ty_1>() - 24usize];
+    ["Alignment of SWFSStorage__bindgen_ty_1__bindgen_ty_1"]
+        [::std::mem::align_of::<SWFSStorage__bindgen_ty_1__bindgen_ty_1>() - 8usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_1::read"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_1, read) - 0usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_1::write"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_1, write) - 8usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_1::flush"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_1, flush) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SWFSStorage__bindgen_ty_1__bindgen_ty_2 {
+    pub root_path: *const swfs_utf8,
+    pub read: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            path: *const swfs_utf8,
+            offset: swfs_u64,
+            buff: *mut ::std::os::raw::c_void,
+            num_bytes: swfs_u32,
+        ) -> bool,
+    >,
+    pub write: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            path: *const swfs_utf8,
+            offset: swfs_u64,
+            buff: *const ::std::os::raw::c_void,
+            num_bytes: swfs_u32,
+        ) -> bool,
+    >,
+    pub flush: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            path: *const swfs_utf8,
+        ) -> bool,
+    >,
+    pub remove: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            path: *const swfs_utf8,
+        ) -> bool,
+    >,
+    pub write_event: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            bytes: *const ::std::os::raw::c_void,
+            num_bytes: swfs_u32,
+        ) -> bool,
+    >,
+    pub read_events: ::std::option::Option<
+        unsafe extern "C" fn(
+            swfs_handle: SWFSHandle,
+            user_data: *mut ::std::os::raw::c_void,
+            out_bytes: *mut *const ::std::os::raw::c_void,
+            out_num_bytes: *mut swfs_u32,
+        ) -> bool,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SWFSStorage__bindgen_ty_1__bindgen_ty_2"]
+        [::std::mem::size_of::<SWFSStorage__bindgen_ty_1__bindgen_ty_2>() - 56usize];
+    ["Alignment of SWFSStorage__bindgen_ty_1__bindgen_ty_2"]
+        [::std::mem::align_of::<SWFSStorage__bindgen_ty_1__bindgen_ty_2>() - 8usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_2::root_path"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_2, root_path) - 0usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_2::read"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_2, read) - 8usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_2::write"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_2, write) - 16usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_2::flush"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_2, flush) - 24usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_2::remove"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_2, remove) - 32usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_2::write_event"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_2, write_event) - 40usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1__bindgen_ty_2::read_events"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1__bindgen_ty_2, read_events) - 48usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SWFSStorage__bindgen_ty_1"]
+        [::std::mem::size_of::<SWFSStorage__bindgen_ty_1>() - 56usize];
+    ["Alignment of SWFSStorage__bindgen_ty_1"]
+        [::std::mem::align_of::<SWFSStorage__bindgen_ty_1>() - 8usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1::block"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1, block) - 0usize];
+    ["Offset of field: SWFSStorage__bindgen_ty_1::file"]
+        [::std::mem::offset_of!(SWFSStorage__bindgen_ty_1, file) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SWFSStorage"][::std::mem::size_of::<SWFSStorage>() - 72usize];
+    ["Alignment of SWFSStorage"][::std::mem::align_of::<SWFSStorage>() - 8usize];
+    ["Offset of field: SWFSStorage::mode"][::std::mem::offset_of!(SWFSStorage, mode) - 0usize];
+    ["Offset of field: SWFSStorage::user_data"]
+        [::std::mem::offset_of!(SWFSStorage, user_data) - 8usize];
 };
 pub const SWFSInitFlag_IncludeInspection: swfs_u32 = 1;
 pub const SWFSInitFlag_DontRunDriver: swfs_u32 = 2;
@@ -240,10 +430,20 @@ pub struct SWFSInit {
     pub log_path: *const ::std::os::raw::c_char,
     pub driver_cache_mb: swfs_u32,
     pub commit_lg2: SWFSCommitLg2,
+    pub storage: *mut SWFSStorage,
+    pub storage_retry_ms: swfs_u32,
+    pub num_callback_threads: ::std::os::raw::c_int,
+    pub read_files: SWFSReadFilesFn,
+    pub dir_readahead: ::std::os::raw::c_int,
+    pub dir_push_depth: ::std::os::raw::c_int,
+    pub prefetch_mode: ::std::os::raw::c_int,
+    pub prefetch_max_jobs: ::std::os::raw::c_int,
+    pub prefetch_open_threads: ::std::os::raw::c_int,
+    pub prefetch_spread: ::std::os::raw::c_int,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of SWFSInit"][::std::mem::size_of::<SWFSInit>() - 192usize];
+    ["Size of SWFSInit"][::std::mem::size_of::<SWFSInit>() - 240usize];
     ["Alignment of SWFSInit"][::std::mem::align_of::<SWFSInit>() - 8usize];
     ["Offset of field: SWFSInit::name"][::std::mem::offset_of!(SWFSInit, name) - 0usize];
     ["Offset of field: SWFSInit::write_dir"][::std::mem::offset_of!(SWFSInit, write_dir) - 8usize];
@@ -261,6 +461,64 @@ const _: () = {
         [::std::mem::offset_of!(SWFSInit, driver_cache_mb) - 112usize];
     ["Offset of field: SWFSInit::commit_lg2"]
         [::std::mem::offset_of!(SWFSInit, commit_lg2) - 116usize];
+    ["Offset of field: SWFSInit::storage"][::std::mem::offset_of!(SWFSInit, storage) - 192usize];
+    ["Offset of field: SWFSInit::storage_retry_ms"]
+        [::std::mem::offset_of!(SWFSInit, storage_retry_ms) - 200usize];
+    ["Offset of field: SWFSInit::num_callback_threads"]
+        [::std::mem::offset_of!(SWFSInit, num_callback_threads) - 204usize];
+    ["Offset of field: SWFSInit::read_files"]
+        [::std::mem::offset_of!(SWFSInit, read_files) - 208usize];
+    ["Offset of field: SWFSInit::dir_readahead"]
+        [::std::mem::offset_of!(SWFSInit, dir_readahead) - 216usize];
+    ["Offset of field: SWFSInit::dir_push_depth"]
+        [::std::mem::offset_of!(SWFSInit, dir_push_depth) - 220usize];
+    ["Offset of field: SWFSInit::prefetch_mode"]
+        [::std::mem::offset_of!(SWFSInit, prefetch_mode) - 224usize];
+    ["Offset of field: SWFSInit::prefetch_max_jobs"]
+        [::std::mem::offset_of!(SWFSInit, prefetch_max_jobs) - 228usize];
+    ["Offset of field: SWFSInit::prefetch_open_threads"]
+        [::std::mem::offset_of!(SWFSInit, prefetch_open_threads) - 232usize];
+    ["Offset of field: SWFSInit::prefetch_spread"]
+        [::std::mem::offset_of!(SWFSInit, prefetch_spread) - 236usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SWFSThawResult {
+    pub num_entries: swfs_u32,
+    pub num_existing: swfs_u32,
+    pub num_created: swfs_u32,
+    pub num_deletions_committed: swfs_u32,
+    pub num_skipped_unreported_deletion: swfs_u32,
+    pub num_skipped_path: swfs_u32,
+    pub num_skipped_conflict: swfs_u32,
+    pub num_skipped_changed_while_frozen: swfs_u32,
+    pub num_skipped_nothing_there: swfs_u32,
+    pub num_restored: swfs_u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SWFSThawResult"][::std::mem::size_of::<SWFSThawResult>() - 40usize];
+    ["Alignment of SWFSThawResult"][::std::mem::align_of::<SWFSThawResult>() - 4usize];
+    ["Offset of field: SWFSThawResult::num_entries"]
+        [::std::mem::offset_of!(SWFSThawResult, num_entries) - 0usize];
+    ["Offset of field: SWFSThawResult::num_existing"]
+        [::std::mem::offset_of!(SWFSThawResult, num_existing) - 4usize];
+    ["Offset of field: SWFSThawResult::num_created"]
+        [::std::mem::offset_of!(SWFSThawResult, num_created) - 8usize];
+    ["Offset of field: SWFSThawResult::num_deletions_committed"]
+        [::std::mem::offset_of!(SWFSThawResult, num_deletions_committed) - 12usize];
+    ["Offset of field: SWFSThawResult::num_skipped_unreported_deletion"]
+        [::std::mem::offset_of!(SWFSThawResult, num_skipped_unreported_deletion) - 16usize];
+    ["Offset of field: SWFSThawResult::num_skipped_path"]
+        [::std::mem::offset_of!(SWFSThawResult, num_skipped_path) - 20usize];
+    ["Offset of field: SWFSThawResult::num_skipped_conflict"]
+        [::std::mem::offset_of!(SWFSThawResult, num_skipped_conflict) - 24usize];
+    ["Offset of field: SWFSThawResult::num_skipped_changed_while_frozen"]
+        [::std::mem::offset_of!(SWFSThawResult, num_skipped_changed_while_frozen) - 28usize];
+    ["Offset of field: SWFSThawResult::num_skipped_nothing_there"]
+        [::std::mem::offset_of!(SWFSThawResult, num_skipped_nothing_there) - 32usize];
+    ["Offset of field: SWFSThawResult::num_restored"]
+        [::std::mem::offset_of!(SWFSThawResult, num_restored) - 36usize];
 };
 pub type SWFSDataCBFn = ::std::option::Option<
     unsafe extern "C" fn(
@@ -285,10 +543,18 @@ unsafe extern "C" {
         swfs_handle: SWFSHandle,
         cb_fn: SWFSDataCBFn,
         cb_user_data: *mut ::std::os::raw::c_void,
+        wait_ms: ::std::os::raw::c_int,
     ) -> bool;
 }
 unsafe extern "C" {
-    pub fn swfsThaw(swfs_handle: SWFSHandle, files: *const SWFSFile) -> bool;
+    pub fn swfsThaw(
+        swfs_handle: SWFSHandle,
+        files: *const SWFSFile,
+        wait_ms: ::std::os::raw::c_int,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn swfsGetThawResult(swfs_handle: SWFSHandle, out_result: *mut SWFSThawResult) -> bool;
 }
 unsafe extern "C" {
     pub fn swfsIsFrozen(swfs_handle: SWFSHandle) -> bool;

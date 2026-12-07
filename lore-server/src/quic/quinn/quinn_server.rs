@@ -36,6 +36,7 @@ use tracing::warn;
 
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::attribute_map::ConnectionId;
+use crate::protocol::attribute_map::QuinnConnection;
 use crate::quic::StreamDataHandler;
 use crate::quic::StreamHandlerFactory;
 use crate::quic::initial_cwnd::InitialCwndBytes;
@@ -512,6 +513,7 @@ async fn handle_conn(
     let context = Arc::new(AttributeMap::default());
     context.insert(conn_span.clone());
     context.insert(ConnectionId(connection_id));
+    context.insert(QuinnConnection(connection.clone()));
 
     let _stats_guard = track_connection_stats(
         service_name,
@@ -567,14 +569,10 @@ async fn handle_conn(
             let draining = draining.clone();
             let reader = readers.token();
             let connection = connection.clone();
-            let send = Arc::new(tokio::sync::Mutex::new(send));
 
             async move {
                 // Get the request off the transport
-                match handler
-                    .handle_stream(&mut recv, send.clone(), &draining)
-                    .await
-                {
+                match handler.handle_stream(&mut recv, send, &draining).await {
                     Ok(_) => {
                         debug!("Successfully handled request for connection");
                     }
@@ -587,11 +585,10 @@ async fn handle_conn(
                     }
                 }
                 drop(reader);
-                // Both halves held open until the connection closes: finishing or stopping a
-                // stream makes the client reconnect, abandoning answers still in transit.
+                // Held open until the connection closes: stopping a stream makes the client
+                // reconnect, abandoning answers still in transit.
                 if draining.is_cancelled() {
                     connection.closed().await;
-                    drop(send);
                 }
             }
             .instrument(info_span!("handle_stream"))

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Lookups and commands whose remote refuses the caller fail with the refusal.
 
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
@@ -9,6 +10,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use lore_base::error::Disconnected;
 use lore_base::error::NotAuthenticated;
 use lore_base::error::NotAuthorized;
 use lore_base::error::NotFound;
@@ -23,7 +25,12 @@ use lore_base::types::Partition;
 use lore_base::types::TypedBytes;
 use lore_error_set::prelude::*;
 use lore_revision::branch;
+use lore_revision::branch::RemoteLatest;
 use lore_revision::branch::merge::MergeIntoOptions;
+use lore_revision::branch::push::MountPolicy;
+use lore_revision::branch::push::PushRun;
+use lore_revision::branch::push::collect_targets;
+use lore_revision::branch::resolve_remote_latest;
 use lore_revision::commit;
 use lore_revision::commit::CommitOptions;
 use lore_revision::file::audit::AuditError;
@@ -48,6 +55,7 @@ use lore_revision::interface::LoreString;
 use lore_revision::layer;
 use lore_revision::layer::Layer;
 use lore_revision::link::LinkFlags;
+use lore_revision::link::refuse_link_cycle;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::BLOCK_NODE_COUNT;
@@ -58,7 +66,9 @@ use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
+use lore_revision::util::path::RelativePath;
 use lore_transport::BranchListResponse;
+use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
 use lore_transport::BranchQueryResponse;
 use lore_transport::BranchRecord;
@@ -72,6 +82,7 @@ use lore_transport::RevisionListStart;
 use lore_transport::SuppliedCredentials;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::auth::AuthMode;
+use lore_transport::quic::client::CongestionAlgorithm;
 use lore_transport::traits::Admin;
 use lore_transport::traits::Environment;
 use lore_transport::traits::Lock;
@@ -111,14 +122,28 @@ enum BranchQueryAnswer {
     Latest(Hash),
     /// No such branch.
     NotFound,
+    /// A refusal of the caller's login.
+    Unauthenticated,
+    /// A lost connection.
+    Disconnected,
 }
 
 /// A remote revision service that refuses the caller on every request but a branch query, which it
 /// answers with `answer`, and counts its branch queries.
 #[derive(Default)]
-struct RefusingRevision {
+pub(crate) struct RefusingRevision {
     queries: AtomicUsize,
     answer: BranchQueryAnswer,
+}
+
+impl RefusingRevision {
+    /// A service that holds no branch: every branch query answers `NotFound`.
+    pub(crate) fn holding_none() -> Self {
+        Self {
+            answer: BranchQueryAnswer::NotFound,
+            ..Self::default()
+        }
+    }
 }
 
 #[async_trait]
@@ -130,6 +155,7 @@ impl Revision for RefusingRevision {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        _: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         Err(refusal())
     }
@@ -148,6 +174,10 @@ impl Revision for RefusingRevision {
             BranchQueryAnswer::Refusal => return Err(refusal()),
             BranchQueryAnswer::Latest(latest) => latest,
             BranchQueryAnswer::NotFound => return Err(ProtocolError::from(NotFound)),
+            BranchQueryAnswer::Unauthenticated => {
+                return Err(ProtocolError::from(NotAuthenticated));
+            }
+            BranchQueryAnswer::Disconnected => return Err(ProtocolError::from(Disconnected)),
         };
         Ok(BranchQueryResponse {
             id: branch.unwrap_or_default(),
@@ -162,8 +192,8 @@ impl Revision for RefusingRevision {
         _: Hash,
         _: bool,
         _: bool,
-    ) -> Result<BranchPushResponse, ProtocolError> {
-        Err(refusal())
+    ) -> Result<BranchPushResponse, BranchPushError> {
+        Err(refusal().into())
     }
 
     async fn branch_list(
@@ -206,14 +236,39 @@ fn refusing_connection(repository: RepositoryId) -> Arc<Connection> {
 }
 
 /// A protocol whose server advertises no authentication, and which refuses the caller the connect
-/// of every service but these, where set: the admin service, which it answers with `admin`, and
-/// the revision service of the repository `served` names, which it answers with the service beside
-/// it. It records the repository of each revision service connect.
+/// of every service but these, where set: the admin service, which it answers with `admin`, the
+/// repository service, which it answers with `repository`, and the revision service of the
+/// repository `served` names, which it answers with the service beside it. It records the
+/// repository of each revision service connect.
 #[derive(Default)]
-struct RefusingProtocol {
+pub(crate) struct RefusingProtocol {
     admin: Option<Arc<dyn Admin>>,
+    repository: Option<Arc<dyn Repository>>,
     served: Option<(RepositoryId, Arc<dyn Revision>)>,
     revision_connects: parking_lot::Mutex<Vec<RepositoryId>>,
+}
+
+impl RefusingProtocol {
+    /// A protocol that answers the repository service with `repository`, and refuses the caller
+    /// the connect of every other service.
+    pub(crate) fn serving_repository(repository: Arc<dyn Repository>) -> Self {
+        Self {
+            repository: Some(repository),
+            ..Self::default()
+        }
+    }
+
+    /// The protocol, answering the revision service of `repository` with `revision` too.
+    pub(crate) fn with_revision(
+        self,
+        repository: RepositoryId,
+        revision: Arc<dyn Revision>,
+    ) -> Self {
+        Self {
+            served: Some((repository, revision)),
+            ..self
+        }
+    }
 }
 
 /// A server environment that advertises no authentication and no endpoint of its own.
@@ -237,6 +292,7 @@ impl Protocol for RefusingProtocol {
         _: Partition,
         _: usize,
         _: &Arc<SuppliedCredentials>,
+        _: CongestionAlgorithm,
     ) -> Result<Arc<dyn Storage>, ProtocolError> {
         Err(refusal())
     }
@@ -265,7 +321,7 @@ impl Protocol for RefusingProtocol {
         _: &str,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Repository>, ProtocolError> {
-        Err(refusal())
+        self.repository.clone().ok_or_else(refusal)
     }
 
     async fn admin(
@@ -307,7 +363,7 @@ fn refusing_services() -> Arc<Connection> {
 }
 
 /// A connection the connection cache holds, which is taken out of the cache when this is dropped.
-struct CachedConnection(Arc<Connection>);
+pub(crate) struct CachedConnection(pub(crate) Arc<Connection>);
 
 impl Drop for CachedConnection {
     fn drop(&mut self) {
@@ -320,7 +376,10 @@ impl Drop for CachedConnection {
 /// connecting from it is handed it, until the [`CachedConnection`] is dropped. The scheme it
 /// registers for `protocol` stays registered, holding `protocol`, until the process ends: the
 /// transport has no way to remove a scheme.
-async fn connected(protocol: Arc<RefusingProtocol>, repository: RepositoryId) -> CachedConnection {
+pub(crate) async fn connected(
+    protocol: Arc<dyn Protocol>,
+    repository: RepositoryId,
+) -> CachedConnection {
     // The protocol a scheme names is process-wide, so each protocol takes a scheme of its own.
     let scheme = format!("refusal-{}", uuid::Uuid::now_v7().simple());
     lore_transport::connection::add(&scheme, protocol).expect("registering the scheme");
@@ -333,6 +392,7 @@ async fn connected(protocol: Arc<RefusingProtocol>, repository: RepositoryId) ->
             "",
             "",
             AuthMode::Auto,
+            None,
         )
         .await
         .expect("the remote advertises no authentication"),
@@ -474,10 +534,17 @@ async fn served_committed_instance() -> (
 /// stored and anchored nowhere. The instance's directory is removed with the [`TempDir`].
 async fn linked_committed_instance() -> (Arc<RepositoryContext>, Hash, TempDir) {
     let (repository, tempdir) = committed_repository("", &[]).await;
+    let linked = state_linking(&repository, Hash::from([9; 32])).await;
+    (repository, linked, tempdir)
+}
+
+/// The state of `repository`'s current revision with a link to [`linked_repository`] at `pin`
+/// added, stored and anchored nowhere.
+async fn state_linking(repository: &Arc<RepositoryContext>, pin: Hash) -> Hash {
     let token = repository
         .try_write_token()
         .expect("The repository was opened for writing");
-    let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(&repository)
+    let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(repository)
         .await
         .expect("loading the current anchor");
     let state = State::deserialize(repository.clone(), revision)
@@ -488,22 +555,21 @@ async fn linked_committed_instance() -> (Arc<RepositoryContext>, Hash, TempDir) 
             repository.clone(),
             linked_repository(),
             BranchId::default(),
-            Hash::from([9; 32]),
+            pin,
             1,
             LinkFlags::NoFlags,
         )
         .await
         .expect("adding a link");
     state.mark_dirty();
-    let linked = state
+    state
         .serialize(repository.clone(), token)
         .await
-        .expect("storing the linked state");
-    (repository, linked, tempdir)
+        .expect("storing the linked state")
 }
 
 /// `repository`, rooted at `tempdir`, opened again over `remote`.
-fn reopened(
+pub(crate) fn reopened(
     repository: &RepositoryContext,
     tempdir: &TempDir,
     remote: Result<Arc<Connection>, ProtocolError>,
@@ -534,11 +600,105 @@ async fn with_execution<F: Future>(body: F) -> F::Output {
     LORE_CONTEXT.scope(setup_test_execution(), body).await
 }
 
+/// A remote latest query that may find no branch reads only the remote's not-found as a missing
+/// branch, and returns a failed query, which a lookup that creates a missing branch must not take
+/// for one.
+#[tokio::test]
+async fn a_remote_latest_query_tells_a_missing_branch_from_a_failed_query() {
+    Box::pin(with_execution(async {
+        let repository = RepositoryId::from(uuid::Uuid::now_v7());
+        let latest = Hash::from([7; 32]);
+        let query = async |answer| {
+            let remote = Connection::detached_revision(
+                Vec::new(),
+                Ok(()),
+                repository,
+                Arc::new(RefusingRevision {
+                    answer,
+                    ..RefusingRevision::default()
+                }),
+            );
+            branch::remote_latest_if_present(remote, repository, BranchId::default()).await
+        };
+
+        assert_eq!(
+            query(BranchQueryAnswer::Latest(latest)).await.unwrap(),
+            Some(latest)
+        );
+        assert_eq!(query(BranchQueryAnswer::NotFound).await.unwrap(), None);
+        let failed = query(BranchQueryAnswer::Disconnected)
+            .await
+            .expect_err("a failed query is no missing branch");
+        assert!(failed.is_disconnected(), "{failed}");
+    }))
+    .await;
+}
+
+/// The remote latest query reports a refusal of the caller's login, at the connect or at the query,
+/// as one, and a refusal of access to the repository as unauthorized only.
+#[tokio::test]
+async fn a_remote_latest_query_reports_a_refused_login() {
+    Box::pin(with_execution(async {
+        let repository = RepositoryId::from(uuid::Uuid::now_v7());
+        let unauthenticated_query = Connection::detached_revision(
+            Vec::new(),
+            Ok(()),
+            repository,
+            Arc::new(RefusingRevision {
+                answer: BranchQueryAnswer::Unauthenticated,
+                ..RefusingRevision::default()
+            }),
+        );
+        let configured = RemoteLatest {
+            configured: true,
+            ..RemoteLatest::default()
+        };
+        let connected = RemoteLatest {
+            connected: true,
+            ..configured
+        };
+        let cases = [
+            (
+                "login refused at the connect",
+                RemoteState::Failed(ProtocolError::from(NotAuthenticated)),
+                RemoteLatest {
+                    unauthenticated: true,
+                    ..configured
+                },
+            ),
+            (
+                "login refused at the query",
+                RemoteState::Connected(unauthenticated_query),
+                RemoteLatest {
+                    unauthenticated: true,
+                    ..connected
+                },
+            ),
+            (
+                "access refused at the connect",
+                RemoteState::Failed(refusal()),
+                configured,
+            ),
+            (
+                "access refused at the query",
+                RemoteState::Connected(refusing_connection(repository)),
+                connected,
+            ),
+        ];
+        for (name, remote, expected) in cases {
+            let context = context_with_remote(repository, remote).await;
+            let remote = resolve_remote_latest(&context, BranchId::from([1; 16])).await;
+            assert_eq!(remote, expected, "{name}");
+        }
+    }))
+    .await;
+}
+
 /// A revision's state the instance does not hold is read from the remote, whose refusal is the
 /// read's failure.
 #[tokio::test]
 async fn a_state_read_the_remote_refuses_reports_the_refusal() {
-    with_execution(async {
+    Box::pin(with_execution(async {
         for refusal in [
             ProtocolError::from(NotAuthenticated),
             ProtocolError::from(NotAuthorized),
@@ -554,7 +714,7 @@ async fn a_state_read_the_remote_refuses_reports_the_refusal() {
             };
             assert_eq!(error.ffi_code(), code, "{error:?}");
         }
-    })
+    }))
     .await;
 }
 
@@ -704,14 +864,14 @@ async fn a_refused_branch_metadata_lookup_asks_the_remote_once() {
 /// its metadata looked up on the remote.
 #[tokio::test]
 async fn a_branch_metadata_lookup_past_an_unreadable_local_copy_reports_the_refusal() {
-    with_execution(async {
+    Box::pin(with_execution(async {
         let branch = BranchId::from([1; 16]);
         for (name, repository) in refusing_contexts().await {
             store_unreadable_metadata(&repository, branch).await;
             let error = branch::metadata(repository, branch).await.expect_err(name);
             assert!(error.is_not_authorized(), "{name}: {error:?}");
         }
-    })
+    }))
     .await;
 }
 
@@ -719,7 +879,7 @@ async fn a_branch_metadata_lookup_past_an_unreadable_local_copy_reports_the_refu
 /// the walk of the local store read: the refusal ends the line there.
 #[tokio::test]
 async fn a_batch_over_a_refusing_remote_holds_the_local_revisions() {
-    with_execution(async {
+    Box::pin(with_execution(async {
         for (name, repository) in refusing_contexts().await {
             let line = crate::branch::write_line(&repository, Hash::from([9; 32]), 2, 2).await;
 
@@ -729,7 +889,7 @@ async fn a_batch_over_a_refusing_remote_holds_the_local_revisions() {
 
             assert_eq!(history, vec![(3, line[1]), (2, line[0])], "{name}");
         }
-    })
+    }))
     .await;
 }
 
@@ -793,24 +953,50 @@ async fn creating_a_branch_the_remote_refuses_writes_nothing() {
 }
 
 /// A create makes the new branch in each linked repository, once the instance's own lookups are
-/// answered. A linked repository the remote refuses the caller fails the create with the refusal.
+/// answered. A linked repository the remote refuses the caller is skipped, and its link keeps its
+/// pin and the branch it followed.
 #[tokio::test]
-async fn creating_a_branch_a_linked_repository_refuses_reports_the_refusal() {
+async fn creating_a_branch_skips_a_linked_repository_that_refuses_it() {
     Box::pin(with_execution(async {
-        let (instance, linked, _tempdir, protocol, _remote) = served_committed_instance().await;
+        let (instance, _linked, _tempdir, protocol, _remote) = served_committed_instance().await;
+        // The create reads the pinned revision for nested links before it asks the linked
+        // repository for the branch, so the link pins a revision the instance holds.
+        let (revision, branch) = lore_revision::instance::load_current_anchor_boxed(&instance)
+            .await
+            .expect("loading the current anchor");
+        let linked = state_linking(&instance, revision).await;
         lore_revision::instance::store_staged_anchor(&instance, linked)
             .await
             .expect("staging the link");
 
-        let error = create_feature_branch(instance.clone())
+        create_feature_branch(instance.clone())
             .await
-            .expect_err("the remote refuses the linked repository");
-        assert!(error.is_not_authorized(), "{error:?}");
+            .expect("the create skips the refusing linked repository");
         assert_eq!(
             *protocol.revision_connects.lock(),
             [instance.id, linked_repository()],
             "the revision services connected"
         );
+        let staged = lore_revision::instance::load_staged_revision(&instance)
+            .await
+            .expect("loading the staged revision")
+            .expect("the link is still staged");
+        let pins: Vec<_> = State::deserialize(instance.clone(), staged)
+            .await
+            .expect("reading the staged state")
+            .link_list(instance.clone())
+            .await
+            .expect("listing the links")
+            .into_iter()
+            .map(|link| {
+                (
+                    link.repository,
+                    link.signature,
+                    link.resolve_branch(BranchId::default()),
+                )
+            })
+            .collect();
+        assert_eq!(pins, [(linked_repository(), revision, branch)]);
     }))
     .await;
 }
@@ -859,6 +1045,59 @@ async fn creating_a_branch_a_layer_refuses_reports_the_refusal() {
     .await;
 }
 
+/// A push of the branch alone leaves the instance's layers out: it never reaches the layer's
+/// repository, which a push of its layers connects to as it plans the layer.
+#[tokio::test]
+async fn a_push_of_the_branch_alone_leaves_the_layers_out() {
+    #[derive(Serialize)]
+    struct LayerConfig {
+        layers: Vec<Layer>,
+    }
+
+    Box::pin(with_execution(async {
+        let (instance, _linked, _tempdir, protocol, _remote) = served_committed_instance().await;
+        let (revision, current_branch) =
+            lore_revision::instance::load_current_anchor_boxed(&instance)
+                .await
+                .expect("loading the current anchor");
+        let layer_id = RepositoryId::from([8; 16]);
+        lore_revision::util::config::save(
+            &LayerConfig {
+                layers: vec![Layer {
+                    target_path: "layer".to_string(),
+                    source_path: String::new(),
+                    repository: layer_id,
+                    metadata: None,
+                    current: revision,
+                    staged: Hash::default(),
+                }],
+            },
+            layer::layer_config_path(&instance).expect("layer config path"),
+        )
+        .await
+        .expect("writing the layer set");
+        let planned = |mounts| {
+            let instance = instance.clone();
+            let protocol = protocol.clone();
+            async move {
+                let run = PushRun {
+                    mounts,
+                    ..PushRun::default()
+                };
+                let _planned =
+                    collect_targets(instance, current_branch, revision, &run, None).await;
+                protocol.revision_connects.lock().contains(&layer_id)
+            }
+        };
+
+        let alone = planned(MountPolicy::RequireOnRemote).await;
+        let layered = planned(MountPolicy::Push).await;
+
+        assert_eq!((alone, layered), (false, true));
+    }))
+    .await;
+}
+
 /// A forced create of a branch, under an id the instance holds for another branch, looks the new
 /// name up to replace the branch it names. A name the instance does not hold is looked up on the
 /// remote, whose refusal fails the create rather than reporting the branch as existing.
@@ -899,14 +1138,14 @@ async fn archiving_a_branch_the_remote_refuses_reports_the_refusal() {
 
 #[tokio::test]
 async fn a_layer_latest_lookup_reports_the_refusal() {
-    with_execution(async {
+    Box::pin(with_execution(async {
         for (name, repository) in refusing_contexts().await {
             let error = lore_revision::layer::latest_revision(repository, BranchId::from([1; 16]))
                 .await
                 .expect_err(name);
             assert!(error.is_not_authorized(), "{name}: {error:?}");
         }
-    })
+    }))
     .await;
 }
 
@@ -1615,5 +1854,38 @@ async fn a_refused_read_of_a_revision_a_last_merged_reset_walks_fails_the_comman
         }
         assert!(differing.is_empty(), "{differing:#?}");
     }))
+    .await;
+}
+
+/// A link cycle check skips a linked repository that refuses the caller.
+#[tokio::test]
+async fn a_link_cycle_check_skips_a_repository_refusing_the_caller() {
+    with_execution(async {
+        let link = context_with_remote(
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            RemoteState::Failed(refusal()),
+        )
+        .await;
+        let state = State::new();
+        state
+            .link_add(
+                link.clone(),
+                linked_repository(),
+                BranchId::default(),
+                Hash::from([5; 32]),
+                1,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+        let mount = RelativePath::from_str("mount").expect("a path");
+
+        refuse_link_cycle(&link, &state, &[linked_repository()], &mount)
+            .await
+            .expect_err("a holder linked directly is refused");
+        refuse_link_cycle(&link, &state, &[], &mount)
+            .await
+            .expect("the refusing repository is skipped");
+    })
     .await;
 }

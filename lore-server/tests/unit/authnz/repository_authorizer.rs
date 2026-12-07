@@ -56,6 +56,7 @@ async fn allow_all_grants_its_fixed_set_with_or_without_a_token() {
             Action::Admin,
             Action::Migrate,
             Action::PushProtected,
+            Action::SetProtected,
         ] {
             let err = AllowAllRepositoryAuthorizer
                 .check_repository_access(token, repository, action)
@@ -95,16 +96,18 @@ mod resources_claim {
     async fn check(claims: &AuthorizationToken, action: Action) -> Result<(), Status> {
         // A URL nothing listens on: reaching for the network here would
         // hang or error, so a verdict proves the claim answered in place.
-        AuthClientAuthorizer::new("https://auth.invalid".to_string())
-            .check_repository_access(
-                Some(&VerifiedToken {
-                    raw: "raw.jwt",
-                    claims,
-                }),
-                repository(),
-                action,
-            )
-            .await
+        AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ))
+        .check_repository_access(
+            Some(&VerifiedToken {
+                raw: "raw.jwt",
+                claims,
+            }),
+            repository(),
+            action,
+        )
+        .await
     }
 
     /// The auth service refuses exchanged access tokens as
@@ -145,7 +148,9 @@ mod resources_claim {
     /// derivation, so their verdicts must agree for every access token.
     #[tokio::test]
     async fn enumeration_agrees_with_the_per_question_path() {
-        let authorizer = AuthClientAuthorizer::new("https://auth.invalid".to_string());
+        let authorizer = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ));
         let tokens = [
             access_token_claims(&format!("urc-{}", repository()), &["read", "migrate"]),
             access_token_claims("urc-somewhere-else", &["read"]),
@@ -245,7 +250,9 @@ mod sync_check {
     /// agrees with its async path. An identity token needs the network.
     #[tokio::test]
     async fn auth_client_answers_access_tokens_and_declines_identity_tokens() {
-        let authorizer = AuthClientAuthorizer::new("https://auth.invalid".to_string());
+        let authorizer = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ));
         let granted = AuthorizationToken {
             resources: Some(vec![lore_server::auth::jwt::ResourcePermission {
                 resource_id: format!("urc-{}", repository()),
@@ -295,7 +302,9 @@ mod sync_check {
     /// No token is answered locally: nothing to forward upstream.
     #[tokio::test]
     async fn auth_client_denies_no_token_without_going_upstream() {
-        let authorizer = AuthClientAuthorizer::new("https://auth.invalid".to_string());
+        let authorizer = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ));
         let err = authorizer
             .check_repository_access(None, repository(), Action::Read)
             .await
@@ -382,7 +391,7 @@ mod granted_access {
             claims: &claims,
         };
         let enumerable: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         ));
         let err = enumerable
             .granted_access(Some(&token), repository())
@@ -434,6 +443,7 @@ mod permits_helper {
             !authorizer
                 .permits(&extensions, repository(), Action::Migrate)
                 .await
+                .unwrap()
         );
     }
 
@@ -456,6 +466,7 @@ mod permits_helper {
             authorizer
                 .permits(&extensions, repository(), Action::Write)
                 .await
+                .unwrap()
         );
     }
 
@@ -469,16 +480,19 @@ mod permits_helper {
             allow_all
                 .permits(&extensions, repository(), Action::Write)
                 .await
+                .unwrap()
         );
         assert!(
             !allow_all
                 .permits(&extensions, repository(), Action::Owner)
                 .await
+                .unwrap()
         );
         assert!(
             !allow_all
                 .permits(&extensions, repository(), Action::Migrate)
                 .await
+                .unwrap()
         );
 
         let tier_1: Arc<dyn RepositoryAuthorizer> = Arc::new(
@@ -491,6 +505,7 @@ mod permits_helper {
             !tier_1
                 .permits(&extensions, repository(), Action::Read)
                 .await
+                .unwrap()
         );
     }
 }
@@ -669,7 +684,12 @@ fn selection_follows_the_flowchart() {
             "auth: {auth:?}, auth_url: {auth_url:?}"
         );
         // Construction agrees with selection for every valid row.
-        repository_authorizer(auth.as_ref(), auth_url.map(ToString::to_string)).unwrap();
+        repository_authorizer(
+            auth.as_ref(),
+            auth_url.map(ToString::to_string),
+            &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+        )
+        .unwrap();
     }
 }
 
@@ -707,7 +727,12 @@ fn implicit_actions_reach_the_tier_1_authorizer() {
         vec![Action::Read, Action::Obliterate]
     );
     assert_eq!(auth_settings("").implicit_actions(), vec![Action::Write]);
-    repository_authorizer(Some(&auth), None).unwrap();
+    repository_authorizer(
+        Some(&auth),
+        None,
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .unwrap();
 }
 
 /// Action names are checked when the config is parsed, so a misspelt or
@@ -766,6 +791,146 @@ fn selection_display_names_the_implementation() {
         AuthorizerSelection::ResourceGrants.to_string(),
         "ResourceGrantsAuthorizer"
     );
+}
+
+/// Answers every check with the error it was built with, and enumerates
+/// nothing.
+pub struct RefusingAuthorizer(pub Status);
+
+#[async_trait]
+impl RepositoryAuthorizer for RefusingAuthorizer {
+    async fn check_repository_access(
+        &self,
+        _token: Option<&VerifiedToken<'_>>,
+        _repository_id: RepositoryId,
+        _action: Action,
+    ) -> Result<(), Status> {
+        Err(self.0.clone())
+    }
+}
+
+mod failed_checks {
+    use super::*;
+
+    fn denials() -> [Status; 2] {
+        [
+            Status::permission_denied("denied"),
+            Status::unauthenticated("token refused"),
+        ]
+    }
+
+    fn failures() -> [Status; 3] {
+        [
+            Status::unavailable("rate limited"),
+            Status::internal("failed"),
+            Status::cancelled("timed out"),
+        ]
+    }
+
+    #[test]
+    fn only_permission_denied_and_unauthenticated_are_denials() {
+        for denial in denials() {
+            assert!(is_denial(&denial), "{denial:?}");
+        }
+        for failure in failures() {
+            assert!(!is_denial(&failure), "{failure:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn permits_with_answers_a_denial_and_returns_a_failure() {
+        let repository: RepositoryId = Context::default().into();
+        for denial in denials() {
+            let permitted = permits_with(
+                &RefusingAuthorizer(denial),
+                None,
+                None,
+                repository,
+                Action::Write,
+            )
+            .await
+            .unwrap();
+            assert!(!permitted);
+        }
+        for failure in failures() {
+            let code = failure.code();
+            let err = permits_with(
+                &RefusingAuthorizer(failure),
+                None,
+                None,
+                repository,
+                Action::Write,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), code);
+        }
+    }
+
+    /// A denial is flattened so the caller learns nothing from its reason; a
+    /// failed check keeps its status, so the caller sees the server fault.
+    #[tokio::test]
+    async fn granted_access_flattens_denials_and_keeps_failures() {
+        let repository: RepositoryId = Context::default().into();
+        for denial in denials() {
+            let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(RefusingAuthorizer(denial));
+            let err = authorizer
+                .granted_access(None, repository)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+        }
+        for failure in failures() {
+            let code = failure.code();
+            let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(RefusingAuthorizer(failure));
+            let err = authorizer
+                .granted_access(None, repository)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code);
+        }
+    }
+
+    /// An auth service that cannot be reached is a failed check the client
+    /// retries, not a denial.
+    #[tokio::test]
+    async fn an_unreachable_auth_service_is_retryable() {
+        let claims = AuthorizationToken::default();
+        let token = VerifiedToken {
+            raw: "identity.jwt",
+            claims: &claims,
+        };
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth_url = format!("http://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let err = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(&auth_url))
+            .check_repository_access(Some(&token), Context::default().into(), Action::Read)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::ResourceExhausted, "{err:?}");
+    }
+
+    /// The auth service's denials stay denials, including `NOT_FOUND`.
+    /// Failures that can clear are retryable, and the rest are internal.
+    #[test]
+    fn auth_service_failures_map_by_whether_they_can_clear() {
+        for (from, to) in [
+            (Code::PermissionDenied, Code::PermissionDenied),
+            (Code::Unauthenticated, Code::Unauthenticated),
+            (Code::Unavailable, Code::ResourceExhausted),
+            (Code::ResourceExhausted, Code::ResourceExhausted),
+            (Code::DeadlineExceeded, Code::ResourceExhausted),
+            (Code::Aborted, Code::ResourceExhausted),
+            (Code::Internal, Code::Internal),
+            (Code::InvalidArgument, Code::Internal),
+            (Code::NotFound, Code::PermissionDenied),
+            (Code::FailedPrecondition, Code::Internal),
+        ] {
+            let mapped = auth_service_failure(&Status::new(from, "upstream detail"));
+            assert_eq!(mapped.code(), to, "{from:?}");
+            assert!(!mapped.message().contains("upstream detail"), "{from:?}");
+        }
+    }
 }
 
 mod authorize_create {

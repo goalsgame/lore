@@ -23,12 +23,14 @@ enum_dispatch = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
 hyper = { workspace = true, features = ["server", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 jsonwebtoken = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
 parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
 pin-project = { workspace = true }
 prost-types = { workspace = true }
 quinn = { workspace = true }
@@ -53,6 +55,7 @@ tokio-stream = { workspace = true }
 toml = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+tonic-types = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true, features = ["timeout", "trace"] }
 tracing = { workspace = true }
@@ -67,6 +70,7 @@ lore-base = { workspace = true }
 lore-aws = { workspace = true }
 lore-gcp = { workspace = true }
 lore-hashicorp = { workspace = true }
+lore-io = { workspace = true }
 lore-storage = { workspace = true }
 lore-revision = { workspace = true }
 lore-transport = { workspace = true }
@@ -81,6 +85,9 @@ zerocopy = { workspace = true }
 # Stands in for the replication client in this crate's own tests, behind `test-util`.
 mockall = { workspace = true, optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { workspace = true }
+
 [build-dependencies]
 tonic-prost-build = { workspace = true }
 
@@ -90,9 +97,9 @@ ctor = { workspace = true }
 lore-base = { workspace = true, features = ["test-util"] }
 lore-credential = { workspace = true }
 lore-storage = { workspace = true, features = ["test-util"] }
+lore-transport = { workspace = true, features = ["test-util"] }
 axum-test = { version = "18.1.0", default-features = false }
 rcgen = { workspace = true }
-http-body = "1.0.1"
 http-body-util = "0.1.3"
 indexmap = { workspace = true }
 mockall = { workspace = true }
@@ -126,6 +133,10 @@ test = false
 name = "uds-bench"
 path = "examples/uds_bench.rs"
 required-features = ["uds-bench"]
+
+[[example]]
+name = "quic-peer-bench"
+path = "examples/quic_peer_bench.rs"
 
 [lib]
 name = "lore_server"

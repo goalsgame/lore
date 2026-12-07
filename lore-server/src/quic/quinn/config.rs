@@ -20,6 +20,7 @@ use crate::quic::StreamHandlerFactory;
 use crate::quic::initial_cwnd::InitialCwndBytes;
 use crate::tls::ReloadableCertificate;
 
+#[lore_macro::test_pub]
 pub struct QuinnConfig {
     // In observability, what is the label that distinguishes this Quinn
     // server from others?
